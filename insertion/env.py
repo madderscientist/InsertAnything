@@ -1371,7 +1371,9 @@ class PlantGroup:
         if self.cfg.noise_curriculum_mode == "adr":
             # 同批混合不同噪声水平，力旋量干扰强度不可从其他特权量推断
             critic = torch.cat((critic, self.episode_noise_scale[:, None]), -1)
-        return obs, critic
+        # 超时不自举且有超时罚分，回报依赖剩余时间；critic 不知道时间只能把它平均掉
+        elapsed = self.length / math.ceil(self.cfg.episode_seconds / 0.02)
+        return obs, torch.cat((critic, elapsed[:, None]), -1)
 
     def alignment(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         z = torch.zeros(self.n, 3, device=self.device)
