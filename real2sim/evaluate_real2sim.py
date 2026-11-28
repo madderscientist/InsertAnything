@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 
-from evaluate import env_trial_quotas, load_checkpoint
+from evaluate import MapPolicy, env_trial_quotas, load_checkpoint
 from insertion import InsertionCfg, InsertionEnv, TRAIN_SHAPES
 from insertion.config import REAL2SIM_VALUES
 from insertion.env import CONTACT_THRESHOLD_N
@@ -92,6 +92,8 @@ COUNTERS = ("steps", "surface_steps", "abs_trans", "abs_rot", "trans_flips", "tr
 def evaluate_real(actor, cfg: InsertionCfg, device: str, trials_per_shape: int) -> list[dict]:
     actor.reset()
     env = InsertionEnv(cfg, device)
+    if isinstance(actor, MapPolicy):
+        actor.search_map = env.search_map
     n = env.num_envs
     shapes = [group.shape for group in env.groups for _ in range(group.n)]
     env_quotas = env_trial_quotas(env.groups, trials_per_shape)
