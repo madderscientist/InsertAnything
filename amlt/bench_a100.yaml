@@ -1,0 +1,51 @@
+# Amulet config file. Docs: https://amulet-docs.azurewebsites.net/config_file.html
+# 提交（仓库根目录）: micromamba run -n amlt amlt run amlt/bench_a100.yaml <实验名> -y -d "<说明>"
+description: InsertAnything search PPO throughput sweep (envs per GPU x mini-batches), palisades33 single-node 8 A100 40GB Premium
+
+target:
+  service: manifold
+  name: palisades33
+  workspace_name: eaiws
+
+environment:
+  # 暂用已跑通的 MCR 镜像，组 ACR 镜像扫描通过后切换（见 amlt/README.md）；只作外壳，Python 环境由 setup_env.sh 从头建
+  registry: mcr.microsoft.com
+  image: aifx/acpt/stable-ubuntu2204-cu126-py310-torch28x:biweekly.202611.1
+
+code:
+  local_dir: $CONFIG_DIR/..
+
+jobs:
+  - name: bench_throughput_a100x8
+    sku: NDv4:G8
+    priority: high
+    sla_tier: Premium
+    identity: managed
+    process_count_per_node: 1
+    command: |-
+      set -euo pipefail
+
+      nvidia-smi
+      nproc
+      which python python3 || true
+
+      bash amlt/setup_env.sh /scratch/insert-venv
+      source /scratch/insert-venv/bin/activate
+      [[ "$$(python -c 'import sys; print(sys.prefix)')" == /scratch/insert-venv ]]
+      python -c "import torch; assert torch.cuda.device_count() == 8; assert all('A100' in torch.cuda.get_device_name(device) and torch.cuda.get_device_properties(device).total_memory >= 39 * 1024**3 for device in range(8))"
+
+      export PYTHONUNBUFFERED=1
+      export OMP_NUM_THREADS=1
+      export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+      export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+      export WARP_CACHE_PATH=/scratch/warp-cache
+
+      python -m search_prior.benchmark_throughput \
+        --output /scratch/bench --report "$$AMLT_OUTPUT_DIR/bench"
+
+    submit_args:
+      env:
+        MKL_THREADING_LAYER: GNU
+        # 镜像预设 EGL 但无 libEGL，训练不渲染
+        MUJOCO_GL: disable
+        _AZUREML_SINGULARITY_JOB_UAI: /subscriptions/b069070b-b0db-4af5-9d76-0f329c377f9e/resourceGroups/eaiws/providers/Microsoft.ManagedIdentity/userAssignedIdentities/eaiws4storage
