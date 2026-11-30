@@ -1,0 +1,57 @@
+# Amulet config file. Docs: https://amulet-docs.azurewebsites.net/config_file.html
+# 单项域消融：每个作业 8×A100，并行 4 组、每组 2 卡，训练参数与本地双卡一致；各项定义见 amlt/ablate.py
+# 提交（仓库根目录）: micromamba run -n amlt amlt run amlt/ablate_a100.yaml <实验名> -y -d "<说明>"
+description: InsertAnything single-factor domain ablation, 4 runs x 2 A100 per job
+
+target:
+  service: manifold
+  name: palisades33
+  workspace_name: eaiws
+
+environment:
+  registry: mcr.microsoft.com
+  image: aifx/acpt/stable-ubuntu2204-cu126-py310-torch28x:biweekly.202611.1
+
+code:
+  local_dir: $CONFIG_DIR/..
+
+search:
+  type: grid
+  max_trials: 6
+  parallel_trials: 6
+  params:
+    - name: specs
+      spec: discrete
+      values:
+        - none_r2-none_r3-stiction_z-wall_friction_r2
+        - none_r4-hard_reset_r2-step_bias_r2-stiction_z_r2
+        - wall_friction_r3-hard_reset_r3-step_bias_r3-pivot_r2
+        - grasp_error_r2-pivot_r3-vibration_r2-stiffness_r2
+        - moment_noise_r2-rotation_bias_r2-plate_friction_r2-down_mass_r2
+        - none_r5-stiction_r4-damping_r2-all_r3
+  job_template:
+    name: ablate_{specs}
+    sku: NDv4:G8
+    priority: high
+    sla_tier: Premium
+    identity: managed
+    process_count_per_node: 1
+    command: |-
+      set -euo pipefail
+
+      bash amlt/setup_env.sh /scratch/insert-venv
+      source /scratch/insert-venv/bin/activate
+      python -c "import torch; assert torch.cuda.device_count() == 8"
+
+      export PYTHONUNBUFFERED=1
+      export OMP_NUM_THREADS=1
+      export MKL_NUM_THREADS=1
+      export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+
+      bash amlt/run_ablate.sh 200 {specs} --episode-seconds 8
+
+    submit_args:
+      env:
+        MKL_THREADING_LAYER: GNU
+        MUJOCO_GL: disable
+        _AZUREML_SINGULARITY_JOB_UAI: /subscriptions/b069070b-b0db-4af5-9d76-0f329c377f9e/resourceGroups/eaiws/providers/Microsoft.ManagedIdentity/userAssignedIdentities/eaiws4storage
