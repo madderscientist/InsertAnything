@@ -194,6 +194,8 @@ class InsertionCfg:
     action_cost_cap: float = 12.0
     completion_bonus: float = 20.0
     safety_failure_penalty: float = 250.0
+    # 不终止时每个超载控制步的一次性罚分，保留超载后的恢复样本
+    overload_penalty: float = 10.0
     timeout_penalty: float = 10.0
 
     def __post_init__(self) -> None:
@@ -388,6 +390,7 @@ class InsertionCfg:
                             self.stagnation_cost_per_second, self.surface_z_free_m,
                             self.action_cost_per_second,
                             self.action_change_cost_per_second, self.timeout_penalty,
+                            self.overload_penalty,
                             self.force_cost_free_n, self.moment_cost_free_nm)
         if any(not math.isfinite(x) or x < 0 for x in cost_nonnegative):
             raise ValueError("completion cost weights and deadbands must be finite and nonnegative")
@@ -514,6 +517,7 @@ class InsertionCfg:
             "initial_z_max": 0.02,
             "action_change_cost_per_second": 0.05,
             "safety_failure_penalty": 250.0,
+            "overload_penalty": 0.0,
             "stiction_force_z": None,
             "stiction_moment_xy": None,
             "mass_min_kg": 0.7,

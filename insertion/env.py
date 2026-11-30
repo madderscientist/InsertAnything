@@ -100,6 +100,7 @@ def completion_cost_terms(
     hole_force: torch.Tensor | None = None,
     stagnation: torch.Tensor | None = None,
     in_contact: torch.Tensor | None = None,
+    overloaded: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     # 奖励 = -dt * Σ 运行成本 + 一次性终端项；各项定义见 REWARD.md
     dt = cfg.physics_dt*cfg.decimation
@@ -109,6 +110,8 @@ def completion_cost_terms(
     magnitude, change = action_costs(cfg, actions, previous_actions, in_contact)
     if stagnation is None:
         stagnation = torch.zeros_like(xy)
+    if overloaded is None:
+        overloaded = torch.zeros_like(success)
     return {
         "time_penalty": torch.full_like(xy, -dt*cfg.time_cost_per_second),
         "position_penalty": -dt*cfg.position_cost_per_second*distance,
@@ -120,6 +123,7 @@ def completion_cost_terms(
         "action_change_penalty": -dt*change,
         "completion_bonus": cfg.completion_bonus*success.float(),
         "safety_failure_penalty": -cfg.safety_failure_penalty*safety_failure.float(),
+        "overload_penalty": -cfg.overload_penalty*overloaded.float(),
         "timeout_penalty": -cfg.timeout_penalty*(timeout & ~success & ~safety_failure).float(),
     }
 
@@ -1655,7 +1659,8 @@ class PlantGroup:
             self.wrench, actions, self.last_action, success, excessive | escaped, timeout,
             tip_center_z=tip_center_z, hole_force=rotate(q, self.wrench[:, :3]),
             stagnation=stagnation,
-            in_contact=(getattr(self, "step_peak_contact", step_force) > CONTACT_THRESHOLD_N))
+            in_contact=(getattr(self, "step_peak_contact", step_force) > CONTACT_THRESHOLD_N),
+            overloaded=None if cfg.terminate_on_overload else overloaded)
         self.last_reward_terms = terms
         reward = torch.stack(list(terms.values())).sum(0)
         self.last_action.copy_(actions)

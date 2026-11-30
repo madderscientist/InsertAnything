@@ -30,6 +30,7 @@ $$
 | `stagnation_penalty` | $s\in[0,1]$ | `stagnation_cost_per_second`（2.0，第二阶段 2.5） | 未达目标深度时推进太慢（3.5） |
 | `completion_bonus` | — | `completion_bonus`（20） | 成功终止（第 4 节） |
 | `safety_failure_penalty` | — | `safety_failure_penalty`（250） | 安全失败终止（第 4 节） |
+| `overload_penalty` | — | `overload_penalty`（10） | 每个超载控制步一次，回合不终止（第 4 节） |
 | `timeout_penalty` | — | `timeout_penalty`（10，第二阶段 60） | 超时且未成功、未安全失败 |
 
 ## 3. 运行成本
@@ -105,7 +106,7 @@ $$
 | 安全失败 | 逃出工作空间（横向超过 `workspace_xy_radius_m`、高度超过 `workspace_z_max_m`、低于孔底）、倾角大于 35°、单环境物理发散（NaN 或接触缓冲溢出） | $-P_X$=250 |
 | 超时 | 达到 `episode_seconds`，且既未成功也未安全失败 | $-P_T$ |
 
-- **过载**：默认 `terminate_on_overload`=false。某一步内 1 ms 子步的未滤波峰值力超过 30 N 或力矩超过 2 N·m 时，回合不终止，只是成功保持计数清零，并由 3.3 的二次负载成本提供梯度。设为 true 时，过载直接按安全失败终止，viser 回放时默认这样处理。
+- **过载**：默认 `terminate_on_overload`=false。某一步内 1 ms 子步的未滤波峰值力超过 30 N 或力矩超过 2 N·m 时，回合不终止，成功保持计数清零，该步扣 `overload_penalty`；策略因此能见到超载后的状态并学会恢复。设为 true 时，过载直接按安全失败终止，viser 回放时默认这样处理。
 - **优先级**：安全失败优先于成功；超时只在既未成功也未安全失败时计入。
 
 ## 5. 防自杀约束

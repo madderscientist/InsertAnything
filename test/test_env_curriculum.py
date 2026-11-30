@@ -213,6 +213,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             self.assertTrue(done.item())
             self.assertEqual(info["reason"].item(), reason)
             self.assertEqual(group.last_reward_terms["completion_bonus"].item(), 0)
+            self.assertEqual(group.last_reward_terms["overload_penalty"].item(), 0)
             getattr(group, field).zero_()
         # 默认训练模式超载不终止，仅重置成功保持计数
         group.cfg = cfg
@@ -224,6 +225,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             self.assertEqual(group.hold.item(), 0)
             self.assertEqual(info["reason"].item(), 0)
             self.assertEqual(group.last_reward_terms["completion_bonus"].item(), 0)
+            self.assertEqual(group.last_reward_terms["overload_penalty"].item(), -cfg.overload_penalty)
             getattr(group, field).zero_()
         group.cfg = replace(cfg, training=False, terminate_on_overload=False)
         group.peak_force.fill_(100)

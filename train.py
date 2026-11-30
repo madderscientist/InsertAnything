@@ -392,6 +392,7 @@ def contract(cfg: InsertionCfg) -> dict:
         "stagnation_window_seconds": cfg.stagnation_window_seconds,
         "surface_z_free_m": cfg.surface_z_free_m,
         "terminate_on_overload": cfg.terminate_on_overload,
+        "overload_penalty": cfg.overload_penalty,
         "enable_timeout": cfg.enable_timeout,
         "rough_surface": {
             "enabled": cfg.rough_surface,
@@ -768,7 +769,7 @@ def restore_environment_progress(env: InsertionEnv, cfg: InsertionCfg, saved: di
                     "stagnation_cost_per_second", "stagnation_window_seconds",
                     "stagnation_speed_threshold_mps", "surface_z_free_m",
                     "xy_cost_radius_fraction", "xy_outer_cost_weight", "z_outer_cost_weight",
-                    "load_cost_cap", "terminate_on_overload",
+                    "load_cost_cap", "terminate_on_overload", "overload_penalty",
                     "enable_timeout", "rough_surface", "rough_max_amplitude_m",
                     "rough_wavelength_min_m", "rough_wavelength_max_m",
                     "action_cost_cap",
