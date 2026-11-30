@@ -1457,7 +1457,8 @@ def run_env_interactive(args: argparse.Namespace) -> None:
         gui_x = server.gui.add_slider("初始 X (mm)", min=-xy_max, max=xy_max, step=0.25, initial_value=0.)
         gui_y = server.gui.add_slider("初始 Y (mm)", min=-xy_max, max=xy_max, step=0.25, initial_value=0.)
         gui_z = server.gui.add_slider("初始尖端高度 (mm)", min=mm(probe.initial_z_min),
-                                      max=mm(probe.initial_z_max), step=0.5, initial_value=15.)
+                                      max=mm(probe.initial_z_max), step=0.5,
+                                      initial_value=min(15., mm(probe.initial_z_max)))
         gui_rx = server.gui.add_slider("初始 Rx (deg)", min=-8., max=8., step=0.5, initial_value=0.)
         gui_ry = server.gui.add_slider("初始 Ry (deg)", min=-8., max=8., step=0.5, initial_value=0.)
         gui_rz = server.gui.add_slider("初始偏航 Rz (deg)", min=-15., max=15., step=0.5, initial_value=0.)
