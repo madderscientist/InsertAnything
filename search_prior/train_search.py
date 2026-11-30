@@ -7,6 +7,7 @@
 import argparse
 from dataclasses import asdict, replace
 import logging
+import math
 import os
 from pathlib import Path
 
@@ -14,12 +15,25 @@ from pathlib import Path
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from insertion import InsertionCfg
-from insertion.config import REAL2SIM_VALUES, runner_config
+from insertion.config import runner_config
 from insertion.model import GSDE_DISTRIBUTION, SKIP_RNN_MODEL
 from insertion.ppo import DEFAULT_ACTOR_MIN_LR
 from train import atomic_json, contract, supervise, validate_ppo_batch_layout
 
 SEARCH_SHAPES = ("triangle", "pentagon", "hexagon", "l", "rectangle", "dual")
+# main 早期（1644dab）的对象与初始化域；其后新增的对象非理想性全部关闭
+MAIN_EARLY_DOMAIN = dict(
+    train_stiffness=(300., 2500., 4., 12.),
+    mass_min_kg=0.7, mass_max_kg=1.5, damping_ratio_min=0.8, damping_ratio_max=1.3,
+    down_mass_min_kg=0.2, down_mass_max_kg=0.4, plate_friction_min=0.25, plate_friction_max=0.6,
+    sensor_tip_min_m=None, target_lowpass=False, rotation_pivot_max_m=0.0, stick_slip_max_pp_m=0.0,
+    step_bias_rate_per_second=0.0, vibration_force_min_n=0.0, vibration_force_max_n=0.0,
+    stiction_force=0.0, stiction_moment=0.0, stiction_force_z=None, stiction_moment_xy=None,
+    stiction_reference_stiffness=None, wall_friction_force=0.0, hard_state_reset_probability=0.0,
+    initial_z_max=0.01, workspace_z_max_m=0.03,
+    initial_tilt=math.radians(3), initial_yaw=math.radians(15),
+    moment_noise=0.001, grasp_position_error=0.00125, rotation_bias=0.0,
+)
 
 
 def parse_critic_lr(value: str) -> float | str:
@@ -28,16 +42,13 @@ def parse_critic_lr(value: str) -> float | str:
 
 def search_config(args: argparse.Namespace) -> InsertionCfg:
     return replace(
-        replace(InsertionCfg(), **REAL2SIM_VALUES),
+        InsertionCfg(), **MAIN_EARLY_DOMAIN,
+        # 奖励沿用 search-8s-load，只对齐对象域
+        action_change_cost_per_second=0.2, free_air_action_change_cost_per_second=0.6,
         # 停滞惩罚只在板面受阻时触发，空中漂移可规避，从零训练会退化为远离板面游荡
         stagnation_cost_per_second=0.0,
-        # 目标上叠加的正弦粘滑空中也一直存在，与真机不符
-        stick_slip_max_pp_m=0.0,
-        wall_friction_force=2.0,
         # 线性变化成本压不住悬空大幅跳变，低阻尼下激起持续振荡
         free_air_action_change_squared=True,
-        # ζ=0.25 超调 44%，满难度下悬空惯性力 p90 近 5 N；0.5 超调 16%
-        damping_ratio_min=0.5,
         # 旧权重下确定性策略 90% 回合超 30 N/2 Nm，首次接触力中位 33 N
         force_cost_per_second=4.0, moment_cost_per_second=4.0, load_rate_cost_per_second=1.0,
         clearance_curriculum=True, noise_curriculum=True, noise_curriculum_mode="adr",
@@ -127,7 +138,7 @@ def main() -> None:
                         help="fixed Adam learning rate of the erase head, independent of the KL schedule")
     parser.add_argument("--coverage-reward", type=float, default=5.0,
                         help="with --search-map, potential-shaping weight on the prior mass removed by the learned erasure")
-    parser.add_argument("--rim-probability", type=float, default=0.5,
+    parser.add_argument("--rim-probability", type=float, default=0.0,
                         help="per-episode probability of a raised rim around the opening")
     parser.add_argument("--episode-seconds", type=float, default=InsertionCfg.episode_seconds)
     parser.add_argument("--prepare-only", action="store_true")

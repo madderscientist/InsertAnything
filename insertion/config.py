@@ -107,6 +107,8 @@ class InsertionCfg:
     noise_zero_steps: int = 25600
     noise_full_steps: int = 204800
     dynamics: str = "train"
+    # train 动力学的平移/旋转刚度对数均匀范围：(N/m 下限, 上限, N·m/rad 下限, 上限)
+    train_stiffness: tuple[float, float, float, float] = (120., 1200., 1.5, 10.)
     training: bool = True
     success_hold_steps: int = 5
     success_opening_required: bool = True
@@ -280,7 +282,8 @@ class InsertionCfg:
                   (self.stick_slip_min_hz, self.stick_slip_max_hz),
                   (self.step_force_bias_min_n, self.step_force_bias_max_n),
                   (self.step_moment_bias_min_nm, self.step_moment_bias_max_nm),
-                  (self.vibration_min_hz, self.vibration_max_hz))
+                  (self.vibration_min_hz, self.vibration_max_hz),
+                  self.train_stiffness[:2], self.train_stiffness[2:])
         if any(not (math.isfinite(a) and math.isfinite(b) and 0 < a <= b) for a, b in ranges):
             raise ValueError("plant randomization ranges must be finite, positive and ordered")
         if self.sensor_tip_min_m is not None and (
@@ -574,6 +577,8 @@ class InsertionCfg:
             values["shapes"] = tuple(values["shapes"])
         if "clearance_levels" in values:
             values["clearance_levels"] = tuple(values["clearance_levels"])
+        if "train_stiffness" in values:
+            values["train_stiffness"] = tuple(values["train_stiffness"])
         return cls(**values)
 
 

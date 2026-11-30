@@ -958,7 +958,7 @@ class PlantGroup:
         else:
             self.goal[ids, 2] = -self.uniform(n, 1, low_depth, high_depth)[:, 0]
         if cfg.dynamics == "train":
-            low, high, rot_low, rot_high = 120., 1200., 1.5, 10.
+            low, high, rot_low, rot_high = cfg.train_stiffness
         elif cfg.dynamics == "soft":
             low, high, rot_low, rot_high = 120., 600., 1.5, 3.
         elif cfg.dynamics == "stiff":
