@@ -104,6 +104,7 @@ def completion_cost_terms(
     stagnation: torch.Tensor | None = None,
     in_contact: torch.Tensor | None = None,
     overloaded: torch.Tensor | None = None,
+    wrench_change: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     # 奖励 = -dt * Σ 运行成本 + 一次性终端项；各项定义见 REWARD.md
     dt = cfg.physics_dt*cfg.decimation
@@ -115,12 +116,21 @@ def completion_cost_terms(
         stagnation = torch.zeros_like(xy)
     if overloaded is None:
         overloaded = torch.zeros_like(success)
+    load_rate = torch.zeros_like(xy)
+    if wrench_change is not None:
+        cap = cfg.load_cost_cap
+        load_rate = (
+            (torch.linalg.vector_norm(wrench_change[:, :3], dim=-1)
+             / cfg.force_rate_reference_n).clamp_max(cap).square()
+            + (torch.linalg.vector_norm(wrench_change[:, 3:], dim=-1)
+               / cfg.moment_rate_reference_nm).clamp_max(cap).square())
     return {
         "time_penalty": torch.full_like(xy, -dt*cfg.time_cost_per_second),
         "position_penalty": -dt*cfg.position_cost_per_second*distance,
         "orientation_penalty": -dt*cfg.orientation_cost_per_second*orientation,
         "force_penalty": -dt*cfg.force_cost_per_second*force.square(),
         "moment_penalty": -dt*cfg.moment_cost_per_second*moment.square(),
+        "load_rate_penalty": -dt*cfg.load_rate_cost_per_second*load_rate,
         "stagnation_penalty": -dt*cfg.stagnation_cost_per_second*stagnation,
         "action_penalty": -dt*cfg.action_cost_per_second*magnitude,
         "action_change_penalty": -dt*change,
@@ -268,6 +278,7 @@ class PlantGroup:
         self.wrench = torch.zeros(self.n, 6, device=device)
         self.wrench_bias = torch.zeros_like(self.wrench)
         self.raw_wrench = torch.zeros_like(self.wrench)
+        self.last_raw_wrench = torch.zeros_like(self.wrench)
         self.filtered_sensor = torch.zeros_like(self.wrench)
         self.hysteresis_sensor = torch.zeros_like(self.wrench)
         self.hysteresis_half_width = torch.tensor(
@@ -1183,7 +1194,8 @@ class PlantGroup:
         self.lowpass_w.index_fill_(0, ids, 0)
         for buffer in (self.length, self.hold, self.peak_force, self.peak_moment,
                        self.step_peak_force, self.step_peak_moment,
-                       self.last_action, self.wrench, self.raw_wrench, self.filtered_sensor,
+                       self.last_action, self.wrench, self.raw_wrench, self.last_raw_wrench,
+                       self.filtered_sensor,
                        self.hysteresis_sensor, self.wall_force_z, self.step_peak_contact):
             buffer.index_fill_(0, ids, 0)
         if cfg.position_observation_delay:
@@ -1667,6 +1679,7 @@ class PlantGroup:
         tip_ema = getattr(self, "tip_ema", None)
         stagnation = (None if tip_ema is None
                       else stagnation_level(cfg, tip, tip_ema, self.length, self.goal[:, 2]))
+        last_raw_wrench = getattr(self, "last_raw_wrench", None)
         timeout = ((self.length >= math.ceil(cfg.episode_seconds / 0.02))
                    if cfg.enable_timeout else torch.zeros_like(success))
         done = success | excessive | escaped | timeout
@@ -1678,10 +1691,15 @@ class PlantGroup:
             tip_center_z=tip_center_z, hole_force=rotate(q, self.wrench[:, :3]),
             stagnation=stagnation,
             in_contact=(getattr(self, "step_peak_contact", step_force) > CONTACT_THRESHOLD_N),
-            overloaded=None if cfg.terminate_on_overload else overloaded)
+            overloaded=None if cfg.terminate_on_overload else overloaded,
+            # 回合首步没有上一步读数
+            wrench_change=(None if last_raw_wrench is None
+                           else (self.raw_wrench - last_raw_wrench) * (self.length > 1).unsqueeze(-1)))
         self.last_reward_terms = terms
         reward = torch.stack(list(terms.values())).sum(0)
         self.last_action.copy_(actions)
+        if last_raw_wrench is not None:
+            last_raw_wrench.copy_(self.raw_wrench)
         # 安全终止优先于成功判定，仅在未触发成功或安全越界时报告超时
         reason = torch.where(success, 1, torch.where(excessive, 2, torch.where(escaped, 3,
                              torch.where(timeout, 4, 0))))

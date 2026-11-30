@@ -25,6 +25,7 @@ $$
 | `orientation_penalty` | $O\in[0,2)$ | `orientation_cost_per_second`（1.0） | 偏航对齐；入孔后倾角回正（3.2） |
 | `force_penalty` | $f^2$，$f\le c_L$ | `force_cost_per_second`（1.0） | 超过死区的接触力（3.3） |
 | `moment_penalty` | $m^2$，$m\le c_L$ | `moment_cost_per_second`（1.0） | 超过死区的接触力矩（3.3） |
+| `load_rate_penalty` | $\min(c_L,\lVert\Delta F\rVert/F_r)^2+\min(c_L,\lVert\Delta M\rVert/M_r)^2$ | `load_rate_cost_per_second`（0；搜索 1.0），$F_r$=`force_rate_reference_n`（5 N），$M_r$=`moment_rate_reference_nm`（0.25 N·m） | 相邻控制步真实腕部载荷跳变（冲击、快速变化） |
 | `action_penalty` | $\lVert\bar a_t\rVert$ | `action_cost_per_second`（0.05） | 动作幅度（3.4） |
 | `action_change_penalty` | $\lVert\bar a_t-\bar a_{t-1}\rVert$ | 悬空 `free_air_action_change_cost_per_second`（0.5）；接触 `action_change_cost_per_second`（0.1） | 动作平滑（3.4） |
 | `stagnation_penalty` | $s\in[0,1]$ | `stagnation_cost_per_second`（2.0，第二阶段 2.5） | 未达目标深度时推进太慢（3.5） |

@@ -188,6 +188,10 @@ class InsertionCfg:
     force_cost_per_second: float = 1.0
     moment_cost_per_second: float = 1.0
     load_cost_cap: float = 1.5
+    # 相邻控制步真实腕部力/力矩变化的平方成本；滤波后的力成本看不到几毫秒的冲击
+    load_rate_cost_per_second: float = 0.0
+    force_rate_reference_n: float = 5.0
+    moment_rate_reference_nm: float = 0.25
     stagnation_cost_per_second: float = 2.0
     stagnation_speed_threshold_mps: float = 0.006
     stagnation_window_seconds: float = 0.4
@@ -403,7 +407,7 @@ class InsertionCfg:
         if not math.isfinite(self.z_outer_cost_weight) or not 0 <= self.z_outer_cost_weight <= 1:
             raise ValueError("z_outer_cost_weight must be finite and in [0, 1]")
         cost_nonnegative = (self.orientation_cost_per_second, self.force_cost_per_second,
-                            self.moment_cost_per_second,
+                            self.moment_cost_per_second, self.load_rate_cost_per_second,
                             self.stagnation_cost_per_second, self.surface_z_free_m,
                             self.action_cost_per_second,
                             self.action_change_cost_per_second, self.timeout_penalty,
@@ -413,6 +417,9 @@ class InsertionCfg:
             raise ValueError("completion cost weights and deadbands must be finite and nonnegative")
         if self.force_cost_free_n >= self.max_force or self.moment_cost_free_nm >= self.max_moment:
             raise ValueError("load cost deadbands must be below safety limits")
+        if not all(math.isfinite(x) and x > 0 for x in (self.force_rate_reference_n,
+                                                        self.moment_rate_reference_nm)):
+            raise ValueError("load rate references must be finite and positive")
         # 卡住时随时可零动作悬停至终止，失败罚分只需超过这条退路的成本即可杜绝自杀
         if self.safety_failure_penalty <= self.hold_cost_bound:
             raise ValueError("safety failure penalty must exceed the discounted cost of holding still until termination")
@@ -443,6 +450,7 @@ class InsertionCfg:
             self.time_cost_per_second + self.position_cost_per_second*self.position_cost_cap
             + 2*self.orientation_cost_per_second + self.force_cost_per_second*load_cap_sq
             + self.moment_cost_per_second*load_cap_sq
+            + self.load_rate_cost_per_second*2*load_cap_sq
             + self.stagnation_cost_per_second
             + self.action_cost_per_second*self.action_cost_cap*math.sqrt(6)
             + self.max_action_change_cost_per_second*2*self.action_cost_cap*math.sqrt(6))
