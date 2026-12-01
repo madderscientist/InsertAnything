@@ -158,6 +158,8 @@ class InsertionCfg:
     # 空间概率记忆：按目标偏差初始化、只减不加的孔位概率图进入观测（insertion/search_map.py）
     spatial_memory: bool = False
     search_map: bool = False
+    # actor 观测末尾追加上一步实际执行的动作（含探索噪声），使接触力响应可归因于对象而非噪声
+    action_observation: bool = False
     # 势函数整形系数 c：Φ = c Σ P0 (1 - e^s)，奖励 γΦ' - Φ，终止时 Φ' = 0，整回合折扣和为零
     search_coverage_reward: float = 0.0
     # >0 时每回合先验宽度在 [min, max] 对数均匀采样、与噪声尺度脱钩；0 按误差分布×噪声尺度

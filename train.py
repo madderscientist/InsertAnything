@@ -172,7 +172,7 @@ def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
             "wrench_bias_sampling": "independent uniform per axis at reset, fixed per episode; actor only",
         }
     return {
-        "version": 1, "actor_dimension": 13, "action_dimension": 6,
+        "version": 1, "actor_dimension": 19 if cfg.action_observation else 13, "action_dimension": 6,
         "policy_period_seconds": 0.02, "quaternion_order": "wxyz",
         "physics_cuda_graph": cfg.physics_cuda_graph,
         "observation_cuda_graph": cfg.observation_cuda_graph,

@@ -28,7 +28,7 @@ def load_checkpoint(path: Path, device: str) -> tuple[dict, RNNModel]:
     config = copy.deepcopy(metadata["runner"]["actor"])
     model_class = resolve_callable(config.pop("class_name"))
     config.pop("cnn_cfg", None)
-    dummy = TensorDict({"actor": torch.zeros(1, 13, device=device)}, [1])
+    dummy = TensorDict({"actor": torch.zeros(1, metadata["contract"]["actor_dimension"], device=device)}, [1])
     actor = model_class(dummy, {"actor": ["actor"]}, "actor", 6, **config).to(device)
     actor.load_state_dict(saved["actor_state_dict"], strict=True)
     head_state = {key.removeprefix("map_head."): value for key, value in saved.get("critic_state_dict", {}).items()

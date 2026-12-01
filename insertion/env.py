@@ -1392,6 +1392,8 @@ class PlantGroup:
             delayed = self.position_history.gather(
                 1, self.position_delay_frames[:, None, None].expand(-1, 1, 3)).squeeze(1)
             obs = torch.cat((delayed, obs[:, 3:]), dim=-1)
+        if self.cfg.action_observation:
+            obs = torch.cat((obs, self.last_action), -1)
         clean = actor_observation(true_tip, q, self.goal, self.identity, self.raw_wrench)
         shape_id = torch.nn.functional.one_hot(
             torch.full((self.n,), ALL_SHAPES.index(self.shape), device=self.device),
@@ -1919,9 +1921,14 @@ class InsertionEnv(VecEnv):
         noise_scale = torch.cat([g.episode_noise_scale.to(self.device) for g in self.groups]).unsqueeze(-1)
         # phase 不进入任何网络，仅供 SmoothPPO 的阶段辅助头作监督标签
         phase = torch.cat([g.phase().to(self.device) for g in self.groups]).unsqueeze(-1)
+        # 同理仅作刚度辅助头标签：以训练范围几何中心为零点的 log 刚度（6 维，含回合内游走）
+        low, high, rot_low, rot_high = self.groups[0].cfg.train_stiffness
+        center = torch.tensor([math.log(low * high) / 2] * 3 + [math.log(rot_low * rot_high) / 2] * 3,
+                              device=self.device)
+        stiffness = torch.cat([g.k.to(self.device) for g in self.groups]).log() - center
         actor = torch.cat([p[0].to(self.device) for p in pairs])
         critic = torch.cat([p[1].to(self.device) for p in pairs])
-        obs = {"free_air": free_air, "noise_scale": noise_scale, "phase": phase}
+        obs = {"free_air": free_air, "noise_scale": noise_scale, "phase": phase, "stiffness": stiffness}
         if self.groups[0].cfg.spatial_memory and self.groups[0].cfg.training:
             patches = self.concurrent_groups(lambda group, pair: group.spatial_height_target(pair[0]), pairs)
             obs[HEIGHT_TARGET] = torch.cat([height.to(self.device) for height in patches])

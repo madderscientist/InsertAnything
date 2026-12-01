@@ -57,6 +57,7 @@ def search_config(args: argparse.Namespace) -> InsertionCfg:
         episode_seconds=args.episode_seconds,
         envs_per_shape=args.envs_per_shape, shape_env_counts=(), adaptive_sampling=True,
         spatial_memory=getattr(args, "spatial_memory", False),
+        action_observation=getattr(args, "action_observation", False),
         search_map=args.search_map, search_coverage_reward=args.coverage_reward if args.search_map else 0.,
         # 上限约为噪声满量程名义先验的 2 倍，噪声课程放开前就见过各种先验宽度
         search_map_sigma_min_m=0.0005 if args.search_map else 0.,
@@ -85,7 +86,8 @@ def search_runner(args: argparse.Namespace) -> dict:
     # 每卡环境数 × 序列长度 × 256 维记忆的更新显存较大，需更小的 minibatch
     runner["algorithm"].update(num_mini_batches=args.mini_batches,
                                phase_coef=args.phase_coef, phase_learning_rate=args.phase_lr,
-                               map_coef=args.map_coef if args.search_map else 0., map_learning_rate=args.map_lr)
+                               map_coef=args.map_coef if args.search_map else 0., map_learning_rate=args.map_lr,
+                               stiffness_coef=getattr(args, "stiffness_coef", 0.))
     runner["algorithm"].update(actor_min_lr=getattr(args, "actor_min_lr", DEFAULT_ACTOR_MIN_LR),
                                critic_learning_rate=getattr(args, "critic_lr", "actor"))
     return runner
@@ -126,6 +128,10 @@ def main() -> None:
                         help="phase cross-entropy weight on the actor memory (default: 0.1, use 0 to disable)")
     parser.add_argument("--phase-lr", type=float, default=1e-3,
                         help="fixed Adam learning rate of the phase head, independent of the KL schedule")
+    parser.add_argument("--action-observation", action="store_true",
+                        help="append the previous executed action to the actor observation")
+    parser.add_argument("--stiffness-coef", type=float, default=0.0,
+                        help="contact-step log-stiffness regression weight on the actor memory (0 disables)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--spatial-memory", action="store_true",
                       help="learn a locally updated latent grid with a surface-height decoder")

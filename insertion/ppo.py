@@ -25,6 +25,7 @@ class SmoothPPO(PPO):
     def __init__(self, actor, critic, *args, smooth_coef: float = 0.0, smooth_force_std: float = 0.5,
                  smooth_moment_std: float = 0.05, phase_coef: float = 0.0, phase_learning_rate: float = 1e-3,
                  map_coef: float = 0.0, map_learning_rate: float = 1e-3, height_coef: float = 0.0,
+                 stiffness_coef: float = 0.0, stiffness_learning_rate: float = 1e-3,
                  actor_min_lr: float = DEFAULT_ACTOR_MIN_LR, critic_learning_rate: float | Literal["actor"] = "actor",
                  **kwargs) -> None:
         if not 0 < actor_min_lr <= 1e-2:
@@ -38,6 +39,8 @@ class SmoothPPO(PPO):
             critic.phase_head = nn.Linear(actor.rnn.rnn.hidden_size, PHASES)
         if map_coef > 0:
             critic.map_head = MapHead(actor.latent_dim)
+        if stiffness_coef > 0:
+            critic.stiffness_head = nn.Linear(actor.rnn.rnn.hidden_size, 6)
         super().__init__(actor, critic, *args, **kwargs)
         if self.rnd or self.symmetry:
             raise ValueError("SmoothPPO does not support RND or symmetry extensions")
@@ -47,6 +50,7 @@ class SmoothPPO(PPO):
         self.smooth_std = torch.tensor([smooth_force_std]*3 + [smooth_moment_std]*3, device=self.device)
         self.phase_coef = phase_coef
         self.map_coef = map_coef
+        self.stiffness_coef = stiffness_coef
         if not math.isfinite(height_coef) or height_coef < 0:
             raise ValueError("height_coef must be finite and nonnegative")
         self.height_coef = height_coef
@@ -55,13 +59,16 @@ class SmoothPPO(PPO):
         self.memory: torch.Tensor | None = None
         phase_params = list(self.critic.phase_head.parameters()) if phase_coef > 0 else []
         map_params = list(self.critic.map_head.parameters()) if map_coef > 0 else []
-        aux_params = set(phase_params + map_params)
+        stiffness_params = list(self.critic.stiffness_head.parameters()) if stiffness_coef > 0 else []
+        aux_params = set(phase_params + map_params + stiffness_params)
         groups = [{"params": list(self.actor.parameters())},
                   {"params": [p for p in self.critic.parameters() if p not in aux_params], "lr": critic_lr}]
         if phase_params:
             groups.append({"params": phase_params, "lr": phase_learning_rate})
         if map_params:
             groups.append({"params": map_params, "lr": map_learning_rate})
+        if stiffness_params:
+            groups.append({"params": stiffness_params, "lr": stiffness_learning_rate})
         if aux_params:
             self.actor.rnn.register_forward_hook(self.store_memory)
         self.optimizer = type(self.optimizer)(groups, lr=self.learning_rate)
@@ -100,6 +107,16 @@ class SmoothPPO(PPO):
         logits = self._raw_critic.phase_head(self.memory).flatten(0, -2)
         accuracy = (logits.argmax(-1) == labels).float().mean()
         return nn.functional.cross_entropy(logits, labels), accuracy
+
+    def stiffness_loss(self, batch) -> tuple[torch.Tensor, torch.Tensor]:
+        # 悬空时刚度不可辨识，只在接触步监督；返回 MSE 与其占标签方差的比例（1 为只会猜均值）
+        target = unpad_trajectories(batch.observations["stiffness"], batch.masks)
+        weight = 1 - unpad_trajectories(batch.observations["free_air"], batch.masks)
+        count = weight.sum().clamp_min(1.) * target.shape[-1]
+        mse = ((self._raw_critic.stiffness_head(self.memory) - target).square() * weight).sum() / count
+        mean = (target * weight).sum((0, 1)) / weight.sum().clamp_min(1.)
+        variance = ((target - mean).square() * weight).sum() / count
+        return mse, mse.detach() / variance.clamp_min(1e-6)
 
     def act(self, obs):
         spatial = getattr(self._raw_actor, "spatial", None)
@@ -149,7 +166,8 @@ class SmoothPPO(PPO):
 
     def update(self) -> dict[str, float]:
         totals = {"value": 0., "surrogate": 0., "entropy": 0., "smooth": 0., "kl": 0.,
-                  "phase": 0., "phase_accuracy": 0., "map": 0., "map_gain": 0.}
+                  "phase": 0., "phase_accuracy": 0., "map": 0., "map_gain": 0.,
+                  "stiffness": 0., "stiffness_residual": 0.}
         generator = (self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
                      if self.actor.is_recurrent or self.critic.is_recurrent
                      else self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs))
@@ -217,6 +235,10 @@ class SmoothPPO(PPO):
             if self.map_coef > 0:
                 map_nll, map_gain = self.map_loss(batch)
                 loss = loss + self.map_coef * map_nll
+            stiffness = stiffness_residual = torch.zeros((), device=self.device)
+            if self.stiffness_coef > 0:
+                stiffness, stiffness_residual = self.stiffness_loss(batch)
+                loss = loss + self.stiffness_coef * stiffness
             if self.spatial_start is not None:
                 target = unpad_trajectories(batch.observations[HEIGHT_TARGET], batch.masks)
                 height_loss, height_error = self._raw_actor.spatial.height_loss(target)
@@ -244,6 +266,8 @@ class SmoothPPO(PPO):
             totals["phase_accuracy"] += phase_accuracy.item()
             totals["map"] += map_nll.item()
             totals["map_gain"] += map_gain.item()
+            totals["stiffness"] += stiffness.item()
+            totals["stiffness_residual"] += stiffness_residual.item()
         self.spatial_start = None
         self.storage.observations.update(maps)
         observations = self.storage.observations.flatten(0, 1)

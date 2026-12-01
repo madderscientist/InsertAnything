@@ -39,7 +39,13 @@ REAL2SIM = {
 STICTION_PARTS = ["stiction_translation", "stiction_z", "stiction_xy", "stiction_rotation"]
 FULL = [k for k in REAL2SIM if k not in STICTION_PARTS]
 DYNAMICS = ["stiffness", "mass", "damping", "lowpass", "stiction", "wall_friction", "pivot"]
-COMPOSITE = {"none": [], "all": FULL, "dynamics": DYNAMICS, "rest": [k for k in FULL if k not in DYNAMICS]}
+# 训练侧开关：actor 追加上一步动作观测；记忆回归接触步 log 刚度
+ARMS = {
+    "actobs": lambda c: (c["environment"].update(action_observation=True), c["contract"].update(actor_dimension=19)),
+    "stiff": lambda c: c["runner"]["algorithm"].update(stiffness_coef=1.0),
+}
+COMPOSITE = {"none": [], "all": FULL, "dynamics": DYNAMICS, "rest": [k for k in FULL if k not in DYNAMICS],
+             "allobs": FULL + ["actobs"], "allstiff": FULL + ["stiff"], "allboth": FULL + ["actobs", "stiff"]}
 
 # 项以 + 连接，~项 表示从前面的组合中去掉，如 all+~stiction+~wall_friction；末尾 _rN 表示第 N 次重复，不影响配置
 path, spec = sys.argv[1], re.sub(r"_r\d+$", "", sys.argv[2])
@@ -51,6 +57,10 @@ for name in spec.split("+"):
         items += COMPOSITE.get(name, [name])
 cfg = json.load(open(path))
 for item in items:
+    if item in ARMS:
+        print(f"arm: {item}")
+        ARMS[item](cfg)
+        continue
     for key, value in REAL2SIM[item].items():
         print(f"{key}: {cfg['environment'][key]} -> {value}")
         cfg["environment"][key] = value

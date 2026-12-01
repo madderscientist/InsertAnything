@@ -61,6 +61,8 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500,
     rng = np.random.default_rng(17)
     hidden_shape = [actor.rnn.rnn.num_layers, 1, actor.rnn.rnn.hidden_size]
     hidden = np.zeros(hidden_shape, dtype=np.float32)
+    width = metadata["contract"]["actor_dimension"]
+    last = torch.zeros(1, width - 13)
     actor.reset()
     max_action_error = max_hidden_error = 0.
     elapsed = []
@@ -68,6 +70,7 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500,
     for index in range(samples):
         if index % 37 == 0:
             hidden.fill(0)
+            last.zero_()
             actor.reset()
         position = torch.from_numpy(rng.uniform(-0.01, 0.01, (1, 3)).astype(np.float32))
         quaternion = rotvec_quat(torch.from_numpy(
@@ -76,8 +79,9 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500,
         goal = torch.tensor([[0., 0., -0.015]])
         wrench = torch.from_numpy((rng.normal(size=(1, 6)) *
                                   [2., 2., 2., 0.05, 0.05, 0.05]).astype(np.float32))
-        obs = actor_observation(position, quaternion, goal, goal_quaternion, wrench)
+        obs = torch.cat((actor_observation(position, quaternion, goal, goal_quaternion, wrench), last), -1)
         expected = actor(TensorDict({"actor": obs}, [1])).numpy()
+        last = torch.from_numpy(expected[:, :width - 13])
         expected_hidden = actor.get_hidden_state().numpy()
         start = time.perf_counter_ns()
         actions, hidden = session.run(None, {"obs": obs.numpy(), "h_in": hidden})
@@ -94,7 +98,7 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500,
         **metadata["contract"],
         "hidden_state": [actor.rnn.rnn.num_layers, "batch", actor.rnn.rnn.hidden_size],
         "onnx": {
-            "inputs": {"obs": [1, 13], "h_in": hidden_shape},
+            "inputs": {"obs": [1, width], "h_in": hidden_shape},
             "outputs": {"actions": [1, 6], "h_out": hidden_shape},
             "dtype": "float32", "batch_size": 1, "deterministic": True,
             "normalization_in_model": True, "action_clipping_in_model": False,
@@ -138,6 +142,7 @@ class OfflinePolicy:
 
     def reset(self) -> None:
         self.model.reset()
+        self.last_action = torch.zeros(1, self.metadata["actor_dimension"] - 13)
 
     @torch.inference_mode()
     def step(self, tip_position: torch.Tensor, tool_quaternion: torch.Tensor,
@@ -156,10 +161,11 @@ class OfflinePolicy:
             raise RuntimeError("offline force limit exceeded; caller must stop the robot")
         if torch.linalg.vector_norm(tip_wrench[:, 3:]) > self.metadata["moment_limit_nm"]:
             raise RuntimeError("offline moment limit exceeded; caller must stop the robot")
-        observation = actor_observation(*values)
+        observation = torch.cat((actor_observation(*values), self.last_action), -1)
         action = self.model(observation)
         if not torch.isfinite(action).all():
             raise FloatingPointError("non-finite actor output")
+        self.last_action = action[:, :self.last_action.shape[1]]
         p, q = action_target(tip_position, tool_quaternion, action,
                              self.metadata["translation_limit_m"],
                              self.metadata["rotation_component_limit_rad"])
@@ -188,7 +194,7 @@ def export(checkpoint: Path, output: Path, samples: int = 500) -> dict:
     generator = torch.Generator().manual_seed(17)
     max_error = 0.0
     for index in range(100):
-        obs = torch.randn(1, 13, generator=generator)
+        obs = torch.randn(1, metadata["contract"]["actor_dimension"], generator=generator)
         original = actor(TensorDict({"actor": obs}, [1]))
         actual = exported(obs)
         torch.testing.assert_close(original, actual, rtol=1e-5, atol=1e-6)
