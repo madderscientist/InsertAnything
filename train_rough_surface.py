@@ -17,9 +17,9 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from rsl_rl.algorithms import PPO
 
 from insertion import InsertionCfg, TRAIN_SHAPES
+from insertion.ppo import SmoothPPO
 from insertion.transforms import rotate, tip_pose
 from train import (ContinuousRunner, LiveInsertionEnv, TrainingStopped,
                    atomic_json, contract, health_state, resume_training,
@@ -171,7 +171,7 @@ class RoughLiveInsertionEnv(LiveInsertionEnv):
         }
 
 
-class RoughStagePPO(PPO):
+class RoughStagePPO(SmoothPPO):
     """Rao-Blackwellized PPO with annealed pathwise wedge-lift bootstrap and hard KL/LR guardrails."""
 
     rough_env: RoughLiveInsertionEnv
@@ -196,9 +196,16 @@ class RoughStagePPO(PPO):
         self.min_lr = float(min_lr)
         self.max_lr = float(max_lr)
         self.update_count = 0
+        if not hasattr(self, "num_adaptive_groups"):
+            self.num_adaptive_groups = len(self.optimizer.param_groups)
+        if not hasattr(self, "fixed_rates"):
+            self.fixed_rates = [g["lr"] for g in self.optimizer.param_groups[self.num_adaptive_groups:]]
+        if not hasattr(self, "smooth_coef"):
+            self.smooth_coef = 0.0
+        if not hasattr(self, "phase_coef"):
+            self.phase_coef = 0.0
         self.learning_rate = min(self.max_lr, max(self.min_lr, float(self.learning_rate)))
-        for pg in self.optimizer.param_groups:
-            pg["lr"] = self.learning_rate
+        self.apply_adaptive_rate()
         self.wedge_gates = torch.zeros(
             self.storage.num_transitions_per_env, self.storage.num_envs, device=self.device)
 
@@ -220,6 +227,9 @@ class RoughStagePPO(PPO):
         mean_surrogate_loss = 0.0
         mean_entropy = 0.0
         mean_escape_loss = 0.0
+        mean_smooth_loss = 0.0
+        mean_phase_loss = 0.0
+        mean_phase_accuracy = 0.0
         executed_updates = 0
         generator = self.storage.recurrent_mini_batch_generator(
             self.num_mini_batches, self.num_learning_epochs)
@@ -247,6 +257,7 @@ class RoughStagePPO(PPO):
             values = self.critic(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[1])
             distribution_params = tuple(p[:original_batch_size] for p in self.actor.output_distribution_params)
             entropy = self.actor.output_entropy[:original_batch_size]
+            clean_mean = self.actor.output_mean
 
             if self.desired_kl is not None and self.schedule == "adaptive":
                 with torch.inference_mode():
@@ -254,16 +265,14 @@ class RoughStagePPO(PPO):
                     kl_mean = torch.mean(kl)
                     if kl_mean > self.desired_kl * 3.5 and executed_updates > 0:
                         self.learning_rate = max(self.min_lr, self.learning_rate / 1.5)
-                        for param_group in self.optimizer.param_groups:
-                            param_group["lr"] = self.learning_rate
+                        self.apply_adaptive_rate()
                         break
                     if self.gpu_global_rank == 0:
                         if kl_mean > self.desired_kl * 2.0:
                             self.learning_rate = max(self.min_lr, self.learning_rate / 1.5)
                         elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
                             self.learning_rate = min(self.max_lr, self.learning_rate * 1.3)
-                    for param_group in self.optimizer.param_groups:
-                        param_group["lr"] = self.learning_rate
+                    self.apply_adaptive_rate()
 
             ratio = torch.exp(actions_log_prob - torch.squeeze(batch.old_actions_log_prob))
             surrogate = -torch.squeeze(batch.advantages) * ratio
@@ -295,6 +304,15 @@ class RoughStagePPO(PPO):
                 - self.entropy_coef * entropy.mean()
                 + escape_loss
             )
+            # 继承 SmoothPPO 的阶段监督与悬空平滑正则，须在平滑正则覆盖 memory 前计算阶段损失
+            phase = phase_accuracy = torch.zeros((), device=self.device)
+            if self.phase_coef > 0:
+                phase, phase_accuracy = self.phase_loss(batch)
+                loss = loss + self.phase_coef * phase
+            smooth = torch.zeros((), device=self.device)
+            if self.smooth_coef > 0:
+                smooth = self.smooth_loss(batch, clean_mean)
+                loss = loss + self.smooth_coef * smooth
 
             self.optimizer.zero_grad()
             loss.backward()
@@ -306,15 +324,24 @@ class RoughStagePPO(PPO):
             mean_surrogate_loss += surrogate_loss.item()
             mean_entropy += entropy.mean().item()
             mean_escape_loss += escape_loss.item()
+            mean_smooth_loss += smooth.item()
+            mean_phase_loss += phase.item()
+            mean_phase_accuracy += phase_accuracy.item()
             executed_updates += 1
 
         denom = max(1, executed_updates)
+        observations = self.storage.observations.flatten(0, 1)
+        self.actor.update_normalization(observations)
+        self.critic.update_normalization(observations)
         self.storage.clear()
         return {
             "value": mean_value_loss / denom,
             "surrogate": mean_surrogate_loss / denom,
             "entropy": mean_entropy / denom,
             "wedge_escape": mean_escape_loss / denom,
+            "smooth": mean_smooth_loss / denom,
+            "phase": mean_phase_loss / denom,
+            "phase_accuracy": mean_phase_accuracy / denom,
         }
 
 
@@ -430,7 +457,7 @@ def build_stage_metadata(source_saved: dict, args: argparse.Namespace,
         "max_lr": args.max_lr,
         "environment": asdict(cfg),
         "runner": runner,
-        "contract": contract(cfg),
+        "contract": contract(cfg, runner),
         "simulation_devices": [args.device],
         "collection_backend": "serial",
     }
@@ -478,8 +505,7 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         resume_training(runner, cfg, attempt)
         max_lr = float(metadata.get("max_lr", 5.0e-5))
         runner.alg.learning_rate = min(max_lr, max(1.5e-5, float(runner.alg.learning_rate)))
-        for pg in runner.alg.optimizer.param_groups:
-            pg["lr"] = runner.alg.learning_rate
+        runner.alg.apply_adaptive_rate()
         if isinstance(runner.alg, RoughStagePPO):
             runner.alg.update_count = int(runner.current_learning_iteration)
     else:
@@ -491,8 +517,7 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         max_lr = float(metadata.get("max_lr", 5.0e-5))
         target_lr = min(max_lr, max(1.5e-5, float(metadata["runner"]["algorithm"]["learning_rate"])))
         runner.alg.learning_rate = target_lr
-        for pg in runner.alg.optimizer.param_groups:
-            pg["lr"] = target_lr
+        runner.alg.apply_adaptive_rate()
         old_std_range = source_saved["infos"]["runner"]["actor"]["distribution_cfg"]["std_range"]
         new_std_range = metadata["runner"]["actor"]["distribution_cfg"]["std_range"]
         init_std = float(metadata["runner"]["actor"]["distribution_cfg"].get("init_std", 0.40))
@@ -618,6 +643,9 @@ def validate_checkpoint_cli(output: Path, ckpt_path: Path, device: str, report_o
         succ_end = torch.zeros(n, dtype=torch.bool, device=device)
         lift_ever = torch.zeros(n, dtype=torch.bool, device=device)
         finish_step = torch.zeros(n, dtype=torch.long, device=device)
+        overload_fail = torch.zeros(n, dtype=torch.bool, device=device)
+        peak_force = torch.zeros(n, device=device)
+        peak_moment = torch.zeros(n, device=device)
         for step in range(max_steps):
             act = actor(obs, stochastic_output=False)
             if step >= 50:
@@ -626,6 +654,9 @@ def validate_checkpoint_cli(output: Path, ckpt_path: Path, device: str, report_o
             actor.reset(dones)
             newly = dones.bool() & (~finished)
             is_succ = newly & (info["terminal"]["reason"] == 1)
+            overload_fail |= newly & (info["terminal"]["reason"] == 2)
+            peak_force = torch.where(newly, info["terminal"]["peak_force"], peak_force)
+            peak_moment = torch.where(newly, info["terminal"]["peak_moment"], peak_moment)
             if step < 400:
                 succ_8s |= is_succ
             succ_end |= is_succ
@@ -644,6 +675,9 @@ def validate_checkpoint_cli(output: Path, ckpt_path: Path, device: str, report_o
             "mean_success_seconds": mean_t,
             "lift_episodes": int(lift_ever.sum().item()),
             "lift_assisted_successes": int((lift_ever & succ_end).sum().item()),
+            "overload_failures": int(overload_fail.sum().item()),
+            "max_force_n": round(float(peak_force.max().item()), 3),
+            "max_moment_nm": round(float(peak_moment.max().item()), 4),
             "total_episodes": int(n),
             "per_shape": shapes_sr,
         }

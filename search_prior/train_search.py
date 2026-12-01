@@ -71,8 +71,9 @@ def search_runner(args: argparse.Namespace) -> dict:
 def prepare(args: argparse.Namespace) -> None:
     devices = [f"cuda:{i}" for i in range(args.gpus)]
     cfg = search_config(args)
+    runner = search_runner(args)
     metadata = {
-        "environment": asdict(cfg), "runner": search_runner(args), "contract": contract(cfg),
+        "environment": asdict(cfg), "runner": runner, "contract": contract(cfg, runner),
         "simulation_devices": devices,
         "collection_backend": "distributed" if len(devices) > 1 else "serial",
     }

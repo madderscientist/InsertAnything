@@ -42,6 +42,15 @@ def wilson(successes: int, trials: int) -> tuple[float, float]:
     return center - half, center + half
 
 
+def env_trial_quotas(groups, trials_per_shape: int) -> list[int]:
+    # 按环境分配固定配额，确保慢超时回合不会被快成功回合的重复重置挤占（无存活偏差）
+    quotas: list[int] = []
+    for group in groups:
+        base, extra = divmod(trials_per_shape, group.n)
+        quotas.extend(base + (1 if i < extra else 0) for i in range(group.n))
+    return quotas
+
+
 @torch.inference_mode()
 def evaluate_condition(actor: RNNModel, cfg: InsertionCfg, device: str,
                        trials_per_shape: int) -> list[dict]:
@@ -50,19 +59,23 @@ def evaluate_condition(actor: RNNModel, cfg: InsertionCfg, device: str,
     actor.reset()
     env = InsertionEnv(cfg, device)
     shapes_by_index = [group.shape for group in env.groups for _ in range(group.n)]
+    env_quotas = env_trial_quotas(env.groups, trials_per_shape)
+    env_counts = [0] * len(env_quotas)
+    max_quota = max(env_quotas)
     obs = env.get_observations()
     records = []
     counts = {s: 0 for s in cfg.shapes}
     steps = 0
-    while min(counts.values()) < trials_per_shape:
+    while any(count < quota for count, quota in zip(env_counts, env_quotas, strict=True)):
         actions = actor(obs)
         obs, _, dones, info = env.step(actions)
         actor.reset(dones)
         terminal = info["terminal"]
         for index in dones.nonzero().flatten().tolist():
-            shape = shapes_by_index[index]
-            if counts[shape] >= trials_per_shape:
+            if env_counts[index] >= env_quotas[index]:
                 continue
+            env_counts[index] += 1
+            shape = shapes_by_index[index]
             counts[shape] += 1
             reason = REASONS[int(terminal["reason"][index])]
             records.append({
@@ -78,7 +91,7 @@ def evaluate_condition(actor: RNNModel, cfg: InsertionCfg, device: str,
                 "termination": reason,
             })
         steps += 1
-        if steps > env.max_episode_length * (math.ceil(trials_per_shape/min(cfg.environment_counts))+1):
+        if steps > env.max_episode_length * (max_quota + 1):
             raise RuntimeError("evaluation exceeded its bounded trial budget")
     return records
 
@@ -118,7 +131,7 @@ def main() -> None:
     parser.add_argument("--seeds", nargs="+", type=int, default=[0, 42, 2026])
     parser.add_argument("--clearances", nargs="+", type=float, default=[0.0001])
     parser.add_argument("--scales", nargs="+", type=float, default=[1.0])
-    parser.add_argument("--dynamics", nargs="+", choices=["train", "nominal", "soft", "stiff"],
+    parser.add_argument("--dynamics", nargs="+", choices=["train", "nominal", "soft", "stiff", "real"],
                         default=["nominal", "soft", "stiff"])
     parser.add_argument("--envs-per-shape", type=int, default=4)
     parser.add_argument("--episode-seconds", type=float, default=None)

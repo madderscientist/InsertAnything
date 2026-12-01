@@ -17,7 +17,8 @@ from tensordict import TensorDict
 from rsl_rl.models import RNNModel
 
 from export_policy import OfflinePolicy, export_onnx
-from evaluate import load_checkpoint
+from evaluate import evaluate_condition, load_checkpoint
+from real2sim.evaluate_real2sim import REAL_PROFILE, evaluate_real, summarize as summarize_real
 from insertion import ALL_SHAPES, InsertionCfg, InsertionEnv, SuccessNoiseCurriculum, runner_config
 from insertion.curriculum import ADRCurriculum, adaptive_environment_counts
 from insertion.distributed import run_distributed, validate_layout
@@ -93,8 +94,16 @@ class PolicyAndViewerTests(unittest.TestCase):
             self.assertLess(report["action_max_absolute_error"], 1e-5)
             manifest = json.loads((output / "contract.json").read_text())
             self.assertEqual(manifest["source"]["iteration"], 42)
+            self.assertEqual(manifest["hidden_state"], [1, "batch", 128])
             self.assertEqual(manifest["onnx"]["inputs"], {"obs": [1, 13], "h_in": [1, 1, 128]})
             self.assertFalse(manifest["onnx"]["safety_checks_in_model"])
+            # 旧检查点 contract 残留错误 hidden_state 时，导出仍按实际模型刷新
+            stale = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            stale["infos"]["contract"]["hidden_state"] = [2, "batch", 128]
+            torch.save(stale, checkpoint)
+            export_onnx(checkpoint, root / "onnx_stale", 100)
+            refreshed = json.loads((root / "onnx_stale" / "contract.json").read_text())
+            self.assertEqual(refreshed["hidden_state"], [1, "batch", 128])
             with np.load(output / "test_vectors.npz") as vectors:
                 self.assertEqual(vectors["obs"].shape, (100, 1, 13))
                 self.assertEqual(vectors["h_out"].shape, (100, 1, 1, 128))
@@ -367,6 +376,123 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         self.assertEqual((cfg.noise_zero_steps, cfg.noise_full_steps), (1600, 12800))
         self.assertTrue(cfg.noise_curriculum)
         self.assertEqual(cfg.noise_curriculum_mode, "success")
+
+    def test_evaluation_per_env_quota_eliminates_survival_bias_and_aligns_real_profile(self):
+        # 4 个并行环境中 2 个每次 1 步快速成功，2 个每次 20 步超时；按完成顺序会虚高至 ~95%，固定配额必为 50%
+        class BiasedDurationEnv:
+            def __init__(self, cfg, device):
+                del device
+                self.cfg = cfg
+                self.groups = [SimpleNamespace(shape="square", n=4, offset=torch.zeros(4, 3),
+                                               step_peak_contact=torch.zeros(4),
+                                               state=lambda: (torch.zeros(4, 3), torch.tensor([[1., 0, 0, 0]]*4), None, None),
+                                               minimum_peg_height_offset=lambda q: torch.zeros(4))]
+                self.num_envs = 4
+                self.max_episode_length = 20
+                self.steps = torch.zeros(4, dtype=torch.long)
+
+            def get_observations(self):
+                return TensorDict({"actor": torch.zeros(4, 13)}, [4])
+
+            def step(self, actions):
+                del actions
+                self.steps += 1
+                done = torch.tensor([True, True, bool(self.steps[2] >= 20), bool(self.steps[3] >= 20)])
+                reason = torch.tensor([1, 1, 4 if done[2] else 0, 4 if done[3] else 0])
+                length = self.steps.clone()
+                self.steps[done] = 0
+                terminal = {"reason": reason, "length": length, "target_depth_m": torch.full((4,), 0.015),
+                            "peak_force": torch.tensor([5., 5., 35., 10.]),
+                            "peak_moment": torch.tensor([0.1, 0.1, 0.5, 2.5])}
+                return self.get_observations(), torch.zeros(4), done, {"terminal": terminal}
+
+        class DummyActor:
+            def reset(self, dones=None):
+                del dones
+
+            def __call__(self, obs):
+                return torch.zeros(obs["actor"].shape[0], 6)
+
+        cfg = InsertionCfg(shapes=("square",), envs_per_shape=4, training=False, terminate_on_overload=True)
+        with patch("evaluate.InsertionEnv", BiasedDurationEnv):
+            rows = evaluate_condition(DummyActor(), cfg, "cpu", trials_per_shape=12)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(sum(r["success"] for r in rows), 6)
+
+        with patch("real2sim.evaluate_real2sim.InsertionEnv", BiasedDurationEnv):
+            real_rows = evaluate_real(DummyActor(), cfg, "cpu", trials_per_shape=12)
+        self.assertEqual(len(real_rows), 12)
+        summary = summarize_real(real_rows)
+        self.assertAlmostEqual(summary["success_rate"], 0.5)
+        self.assertEqual(summary["overload_trials"], 6)
+        self.assertAlmostEqual(summary["max_force_n"], 35.0)
+        self.assertAlmostEqual(summary["max_moment_nm"], 2.5)
+        # REAL_PROFILE 对齐主要噪声与边界参数（不强制覆写 terminate_on_overload），不同源配置套用后同分布
+        self.assertNotIn("terminate_on_overload", REAL_PROFILE)
+        old_cfg = replace(InsertionCfg(force_bias=0.0, initial_tilt=0.05), **REAL_PROFILE)
+        new_cfg = replace(InsertionCfg(force_bias=2.0, initial_tilt=0.3), **REAL_PROFILE)
+        self.assertEqual(old_cfg, new_cfg)
+
+    def test_rough_stage_ppo_preserves_smooth_ppo_invariants_and_contract_hidden_state(self):
+        from rsl_rl.storage import RolloutStorage
+        from insertion.ppo import SmoothPPO
+        from train_rough_surface import RoughStagePPO
+
+        self.assertTrue(issubclass(RoughStagePPO, SmoothPPO))
+        self.assertFalse(torch.backends.cudnn.allow_tf32)
+        self.assertFalse(torch.backends.cuda.matmul.allow_tf32)
+        obs = TensorDict({"actor": torch.randn(4, 13), "critic": torch.randn(4, 15)}, [4])
+        groups = {"actor": ["actor"], "critic": ["critic"]}
+        actor = RNNModel(obs, groups, "actor", 6, hidden_dims=(16,), rnn_type="gru",
+                         rnn_hidden_dim=16, rnn_num_layers=1, obs_normalization=True,
+                         distribution_cfg={"class_name": "HeteroscedasticGaussianDistribution", "init_std": 0.4})
+        critic = RNNModel(obs, groups, "critic", 1, hidden_dims=(16,), rnn_type="gru",
+                          rnn_hidden_dim=16, rnn_num_layers=1, obs_normalization=True)
+        storage = RolloutStorage("rl", 4, 4, obs, [6])
+        alg = RoughStagePPO(actor, critic, storage, num_learning_epochs=1, num_mini_batches=2, smooth_coef=0.0)
+        fake_env = SimpleNamespace(current_wedge_gate=lambda: torch.zeros(4))
+        alg.attach_rough_escape(fake_env, escape_loss_coef=0.1, lift_target=5.5, lift_scale=10.0)
+        count_before = int(actor.obs_normalizer.count.item())
+        with torch.inference_mode():
+            for _ in range(4):
+                alg.act(obs)
+                alg.process_env_step(obs, torch.zeros(4), torch.zeros(4, dtype=torch.long), {})
+            # 采样期间观测归一化必须冻结
+            self.assertEqual(int(actor.obs_normalizer.count.item()), count_before)
+            alg.compute_returns(obs)
+        alg.update()
+        # 更新结束后合并整批观测归一化
+        self.assertEqual(int(actor.obs_normalizer.count.item()), count_before + 16)
+        custom_runner = runner_config(128)
+        custom_runner["actor"].update(rnn_num_layers=1, rnn_hidden_dim=256)
+        self.assertEqual(contract(InsertionCfg(), custom_runner)["hidden_state"], [1, "batch", 256])
+        self.assertEqual(contract(InsertionCfg())["hidden_state"], [1, "batch", 128])
+
+    def test_run_finite_sets_curriculum_rollout_steps_and_saves_progress(self):
+        from train import run_finite
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "finite"
+            captured = {}
+            fake_env = SimpleNamespace(
+                curriculum_rollout_steps=256, policy_steps=32, total_transitions=640,
+                noise_curriculum=SuccessNoiseCurriculum(("square",), (0.002, 0.0001), 0),
+                advance_noise_curriculum=Mock(return_value={}),
+            )
+            fake_runner = SimpleNamespace(
+                learn=Mock(),
+                save=lambda path, infos=None: captured.update(path=path, infos=infos),
+            )
+            argv = ["train.py", "--output", str(out), "--envs-per-shape", "4", "--steps", "16",
+                    "--iterations", "2", "--shapes", "square"]
+            with (patch("sys.argv", argv),
+                  patch("train.InsertionEnv", return_value=fake_env),
+                  patch("train.make_runner", return_value=fake_runner),
+                  patch("train.run_finite", wraps=run_finite)):
+                main()
+            self.assertEqual(fake_env.curriculum_rollout_steps, 16)
+            fake_env.advance_noise_curriculum.assert_called_once()
+            self.assertEqual(captured["infos"]["progress"], {"policy_steps": 32, "transitions": 640})
+            self.assertIn("noise_curriculum_state", captured["infos"])
 
     def test_sampler_handoff_cooldown_smoothing_and_curriculum_change(self):
         cfg = InsertionCfg(envs_per_shape=512, noise_curriculum=True,

@@ -92,6 +92,7 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500,
     source = torch.load(checkpoint, map_location="cpu", weights_only=True)
     contract = {
         **metadata["contract"],
+        "hidden_state": [actor.rnn.rnn.num_layers, "batch", actor.rnn.rnn.hidden_size],
         "onnx": {
             "inputs": {"obs": [1, 13], "h_in": hidden_shape},
             "outputs": {"actions": [1, 6], "h_out": hidden_shape},
@@ -196,7 +197,11 @@ def export(checkpoint: Path, output: Path, samples: int = 500) -> dict:
             actor.reset()
             exported.reset()
     exported.save(str(output / "actor.pt"))
-    (output / "contract.json").write_text(json.dumps(metadata["contract"], indent=2) + "\n")
+    exported_contract = {
+        **metadata["contract"],
+        "hidden_state": [actor.rnn.rnn.num_layers, "batch", actor.rnn.rnn.hidden_size],
+    }
+    (output / "contract.json").write_text(json.dumps(exported_contract, indent=2) + "\n")
     policy = OfflinePolicy(output)
     position = torch.tensor([[0., 0, 0.005]])
     quaternion = torch.tensor([[1., 0, 0, 0]])

@@ -1901,7 +1901,7 @@ class InsertionEnv(VecEnv):
             scale_ok = torch.isclose(episode_scales, scale_target)
             clearance_ok = torch.isclose(episode_clearances, clearance_target, rtol=0., atol=1e-9)
             if isinstance(self.noise_curriculum, ADRCurriculum):
-                # 普通回合两维本就随机；边界回合须钉在当前边界（课程中途变化或困难状态回放的不计）
+                # 普通回合两维本就随机；边界回合按噪声/间隙是否匹配当前边界筛选（困难回放仅在间隙不再匹配时排除）
                 eligible = (probes == 0) | ((probes == 1) & scale_ok) | ((probes == 2) & clearance_ok)
             else:
                 eligible = scale_ok & clearance_ok & (terminal["reason"] != CURRICULUM_TRUNCATION)
@@ -1915,9 +1915,6 @@ class InsertionEnv(VecEnv):
         logs["episode/simulation_failures"] = terminal["simulation_failure"].float().sum()
         ended = dones & (terminal["reason"] != CURRICULUM_TRUNCATION)
         hard = terminal["hard_start"] & ended
-        logs["episode/hard_start_fraction"] = hard.float().sum() / ended.float().sum().clamp_min(1)
-        logs["episode/hard_start_success"] = (
-            (hard & (terminal["reason"] == 1)).float().sum() / hard.float().sum().clamp_min(1))
         logs["curriculum/noise_scale"] = torch.tensor(
             self.groups[0].noise_scale, device=self.device)
         for key in self.groups[0].last_reward_terms:
@@ -1933,6 +1930,14 @@ class InsertionEnv(VecEnv):
         # 一次同步取得各组是否有结束环境，无结束的组跳过重置且不消耗随机数
         dones_by_group = [r[1] for r in results]
         active = torch.stack([d.any().to(self.device) for d in dones_by_group]).tolist()
+        if not self.curriculum_distributed and any(active):
+            ended_count = ended.float().sum()
+            if float(ended_count) > 0:
+                hard_count = hard.float().sum()
+                logs["episode/hard_start_fraction"] = hard_count / ended_count
+                if float(hard_count) > 0:
+                    logs["episode/hard_start_success"] = (
+                        (hard & (terminal["reason"] == 1)).float().sum() / hard_count)
         self.concurrent_groups(lambda g, x: g.reset_masked(x[0]) if x[1] else None,
                                list(zip(dones_by_group, active)))
         for shape, counts in successes.items():

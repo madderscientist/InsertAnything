@@ -146,6 +146,47 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         # 成功率窗口含边界回合
         self.assertAlmostEqual(float(logs["curriculum/success/square"]), 0.12)
 
+    def test_hard_start_logs_omitted_without_terminations_to_avoid_zero_dilution(self):
+        cfg = InsertionCfg(shapes=("triangle",), envs_per_shape=4, shape_randomization=True,
+                           training=True, noise_curriculum=True, noise_curriculum_mode="adr",
+                           clearance_curriculum=True)
+        group = PlantGroup.__new__(PlantGroup)
+        group.cfg, group.shape, group.device, group.n = cfg, "triangle", "cpu", 4
+        group.clearance, group.pending_clearance = cfg.clearance, None
+        group.length = torch.zeros(4, dtype=torch.long)
+        group.episode_noise_scale = torch.zeros(4)
+        group.episode_boundary = torch.tensor([0, 1, 2, 1], dtype=torch.long)
+        group.shape_params = torch.full((4, 4), 0.002)
+        group.reset_masked = lambda done: None
+        env = InsertionEnv.__new__(InsertionEnv)
+        env.groups, env.device, env.num_envs = [group], "cpu", 4
+        env.policy_steps = env.total_transitions = 0
+        env.curriculum_rollout_steps, env.curriculum_distributed = 128, False
+        env.curriculum_pending = []
+        env.curriculum_cohort = env.curriculum_cohort_seen = env.curriculum_cohort_armed = None
+        env.curriculum_shape_ids = torch.zeros(4, dtype=torch.long)
+        env.episode_length_buf = torch.zeros(4, dtype=torch.long)
+        env.search_map = None
+        env.noise_curriculum = ADRCurriculum(cfg.shapes, 0.002, 0.0001)
+        env.concurrent_groups = lambda work, inputs: [work(group, inputs[0])]
+        env.get_observations = lambda: None
+        info_none = {"reason": torch.zeros(4, dtype=torch.long), "time_outs": torch.zeros(4, dtype=torch.bool),
+                     "hard_start": torch.zeros(4, dtype=torch.bool), "simulation_failure": torch.zeros(4, dtype=torch.bool)}
+        env.launch_groups = lambda chunks: [(torch.zeros(4), torch.zeros(4, dtype=torch.bool), info_none,
+                                             torch.zeros(4, dtype=torch.bool), {})]
+        _, _, _, extras_none = env.step(torch.zeros(4, 6))
+        self.assertNotIn("episode/hard_start_fraction", extras_none["log"])
+        self.assertNotIn("episode/hard_start_success", extras_none["log"])
+
+        info_done = {"reason": torch.tensor([1, 1, 1, 4]), "time_outs": torch.tensor([False, False, False, True]),
+                     "hard_start": torch.tensor([True, True, False, False]),
+                     "simulation_failure": torch.zeros(4, dtype=torch.bool)}
+        env.launch_groups = lambda chunks: [(torch.zeros(4), torch.ones(4, dtype=torch.bool), info_done,
+                                             torch.zeros(4, dtype=torch.bool), {})]
+        _, _, _, extras_done = env.step(torch.zeros(4, 6))
+        self.assertAlmostEqual(float(extras_done["log"]["episode/hard_start_fraction"]), 0.5)
+        self.assertAlmostEqual(float(extras_done["log"]["episode/hard_start_success"]), 1.0)
+
     def test_curriculum_counts_first_episodes_and_excludes_later_in_progress_episodes(self):
         curriculum = SuccessNoiseCurriculum(("square",))
         env = SimpleNamespace(

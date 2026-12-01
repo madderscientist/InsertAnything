@@ -48,7 +48,7 @@ def prepare(source: Path, output: Path, device: str, envs_per_shape: int | None 
     if steps is not None:
         runner["num_steps_per_env"] = steps
     metadata = {
-        "environment": asdict(cfg), "runner": runner, "contract": contract(cfg),
+        "environment": asdict(cfg), "runner": runner, "contract": contract(cfg, runner),
         "simulation_devices": [device], "collection_backend": "serial",
         "real2sim_source": {
             "checkpoint": str(source.resolve()), "iteration": saved["iter"],

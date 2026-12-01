@@ -27,6 +27,7 @@ SEARCH = dict(initial_xy=0.005, workspace_xy_radius_m=0.025)
 
 
 class SearchPriorTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_randomized_shapes_insert_only_when_aligned(self):
         cfg = InsertionCfg(shapes=SEARCH_SHAPES, envs_per_shape=16, shape_randomization=True,
                            rim_probability=0.5, training=False, dynamics="nominal", seed=3,
@@ -63,6 +64,7 @@ class SearchPriorTests(unittest.TestCase):
                 if g.shape == "dual":
                     self.assertFalse(bool(inserted[shifted].any()))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_domain_randomization_grows_with_curriculum_difficulty(self):
         cfg = InsertionCfg(shapes=("rectangle",), envs_per_shape=256, shape_randomization=True,
                            rim_probability=1.0, target_lowpass=True, target_lowpass_off_probability=1.0,
@@ -83,6 +85,7 @@ class SearchPriorTests(unittest.TestCase):
         self.assertLess(float(g.damping_ratio.min()), 0.4)
         self.assertTrue(bool((g.rim_height > 0).all()))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_masked_graph_reset_keeps_running_envs_and_matches_eager(self):
         for shape in ("dual", "pentagon"):
             with self.subTest(shape=shape):
@@ -137,6 +140,7 @@ class SearchPriorTests(unittest.TestCase):
         for key, value in eager.items():
             self.assertTrue(torch.equal(value, replay[key]), key)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_hard_start_restores_recorded_shape(self):
         cfg = InsertionCfg(shapes=("rectangle",), envs_per_shape=8, shape_randomization=True,
                            hard_state_reset_probability=1.0, seed=5)
@@ -159,6 +163,7 @@ class SearchPriorTests(unittest.TestCase):
         self.assertTrue(bool(torch.allclose(g.sim.model.geom_pos[:, wall, 2],
                                             torch.full((g.n,), -g.geometry.depth/2 - 0.0015, device=g.device))))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_adr_clearance_offsets_polygon_walls_without_gaps(self):
         cfg = InsertionCfg(shapes=("pentagon", "rectangle"), envs_per_shape=256, shape_randomization=True,
                            training=True, noise_curriculum=True, noise_curriculum_mode="adr",
@@ -206,6 +211,7 @@ class SearchPriorTests(unittest.TestCase):
                 covered |= (local.abs() <= half[:, None]).all(-1)
             self.assertTrue(bool((covered == expected).all()), sign)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_recurrent_actor_critic_trains_resumes_and_exports(self):
         torch.set_num_threads(1)
         cfg = InsertionCfg(envs_per_shape=4, shapes=("square",), episode_seconds=0.08, **SEARCH)
@@ -334,6 +340,7 @@ class SearchPriorTests(unittest.TestCase):
             model(obs, stochastic_output=True)
             self.assertFalse(torch.equal(dist.epsilon[8:], epsilon[8:]))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_concurrent_group_streams_match_serial(self):
         cfg = InsertionCfg(envs_per_shape=8, shapes=("square", "triangle", "l"), seed=7,
                            physics_cuda_graph=True, observation_cuda_graph=True, **SEARCH)

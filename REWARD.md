@@ -79,7 +79,7 @@ $$
 - **死区**：$F_0$=`force_cost_free_n`=5 N，$M_0$=`moment_cost_free_nm`=0.1 N·m。
 - **归一化**：$F_{\max}$=30 N、$M_{\max}$=2 N·m 是安全阈值；$c_L$=`load_cost_cap`=1.5 使超限区仍有梯度，二次代价最高 2.25 倍。
 - **入孔过渡**（`inserted_load_cost`=true）：端面中心 $z_{\text{center}}$ 从孔口进入到 $d_{\text{load}}$=`inserted_load_depth_m`=3 mm 的过程中，$w_z$ 从 1 线性降到 0，孔系轴向力 $F_{H,z}$ 和两个死区一起撤掉。入孔后只罚横向力和全部力矩。
-- **不影响安全检查**：这只是奖励的变化；逐子步的完整力/力矩峰值安全检查不受影响。
+- **与过载检查的关系**：`terminate_on_overload=true` 时的安全终止与 `peak_force` 仍使用完整三维未滤波力峰值；`terminate_on_overload=false` 时用于扣 `overload_penalty` 与清零保持计数的单步过载判定（`step_peak_force`）与本节一致，入孔后按 $w_z$ 衰减孔系轴向力 $F_{H,z}$。
 
 ### 3.4 动作 $\bar a$
 
@@ -106,7 +106,7 @@ $$
 | 安全失败 | 逃出工作空间（横向超过 `workspace_xy_radius_m`、高度超过 `workspace_z_max_m`、低于孔底）、倾角大于 35°、单环境物理发散（NaN 或接触缓冲溢出） | $-P_X$=250 |
 | 超时 | 达到 `episode_seconds`，且既未成功也未安全失败 | $-P_T$ |
 
-- **过载**：默认 `terminate_on_overload`=false。某一步内 1 ms 子步的未滤波峰值力超过 30 N 或力矩超过 2 N·m 时，回合不终止，成功保持计数清零，该步扣 `overload_penalty`；策略因此能见到超载后的状态并学会恢复。设为 true 时，过载直接按安全失败终止，viser 回放时默认这样处理。
+- **过载**：默认 `terminate_on_overload`=false。训练模式（`training=true`）下，某一步内 1 ms 子步的单步峰值力（`inserted_load_cost=true` 时入孔后按 $w_z$ 衰减轴向力 $F_{H,z}$）超过 30 N 或力矩超过 2 N·m 时，回合不终止，成功保持计数清零，该步扣 `overload_penalty`；策略因此能见到超载后的状态并学会恢复。`training=false` 且 `terminate_on_overload=false` 时不终止也不清零保持计数（`evaluate.py` 与 `evaluate_real2sim.py` 继承检查点的 `terminate_on_overload`，峰值载荷记录在评估报告中）；设为 true 时按完整三维峰值直接安全失败终止，viser 回放默认开启 true。
 - **优先级**：安全失败优先于成功；超时只在既未成功也未安全失败时计入。
 
 ## 5. 防自杀约束

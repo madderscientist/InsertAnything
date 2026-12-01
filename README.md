@@ -83,7 +83,7 @@ micromamba run -n mj python viser_view.py \
 
 # --ignore-overload 仅关闭仿真回放的过载终止，保留载荷/越界/超时检查，非安全评估。
 
-# 冻结策略多条件泛化评估（输出 trials.csv 与 summary.json）
+# 冻结策略多条件泛化评估（输出 trials.csv 与 summary.json；继承检查点的 terminate_on_overload，峰值载荷见报告）
 micromamba run -n mj python evaluate.py runs/continuous_dual/checkpoint.pt \
   --seeds 0 42 2026 --trials 16 --dynamics nominal soft stiff \
   --clearances 0.0001 0.0005 --scales 1.0 0.8 1.2 \
@@ -137,7 +137,7 @@ Release 续训需要完整 checkpoint 和对应 `config.json`；ONNX 仅供推�
 单位为 N 和 N·m。默认 `wrench_bias_distribution=uniform_magnitude`：
 力与力矩分别独立采样球面均匀方向，幅度在 `[0, 上限]` 上均匀采样（不是球体体积均匀）。
 每回合 reset 时采样并乘以当时的 `noise_scale`，回合内固定；
-叠加于滤波后的 Actor 力旋量，不改变真实载荷、奖励、安全判据或 57 维 Critic。
+叠加于滤波后的 Actor 力旋量，不改变真实载荷、奖励、安全判据或特权 Critic。
 当前新训练默认力 bias 幅度 0–0.5 N、力矩 bias 幅度 0–0.1 N·m；
 显式设为零可关闭。旧检查点缺少分布字段时按 `per_axis` 恢复原逐轴采样；
 旧检查点缺少 bias 数值字段时仍按零加载，保持历史行为；
@@ -196,11 +196,11 @@ X/Y 位置和三个旋转分量随 `difficulty` 缩放，Z 高度不缩放。
   0/20 ms，仅影响 Actor 的完整带噪位置误差；姿态、力觉及 Critic 仍取当前帧。
   reset 初始化历史，每策略步只推进一次，读取和 CUDA 捕获不推进历史。
   `--no-position-observation-delay` 可关闭；旧检查点缺字段按 false 恢复。
-- **入孔负载成本**：`inserted_load_cost=true` 时，真实端面中心 `z<-4 mm`
+- **入孔负载成本**：`inserted_load_cost=true` 时，真实端面中心 `z<-3 mm`
   后惩罚孔系 Fx/Fy 及全部力矩，无死区；此前使用 5 N/0.1 N·m 全范数死区。
-  原始载荷安全检查不变。`--no-inserted-load-cost` 或旧配置缺字段时沿用原奖励，
+  `terminate_on_overload=true` 时的完整三维载荷安全终止不变；`terminate_on_overload=false` 时的单步过载判定同样在入孔后衰减轴向力 Fz。`--no-inserted-load-cost` 或旧配置缺字段时沿用原奖励，
   详见 [REWARD.md](./REWARD.md)。
-- **Critic 特权输入（57 维）**：包含无噪真实状态、线速度/角速度、6 轴刚度与阻尼、质量/主惯量、下游质量/惯量、标定误差、夹持偏移及几何类别独热编码。
+- **Critic 特权输入**：包含无噪真实状态、线速度/角速度、6 轴刚度与阻尼、质量/主惯量、下游质量/惯量、标定误差、夹持偏移、几何类别独热编码与已用时间比例。常规任务为 58 维；随机形状搜索为 65 维，叠加 ADR 回合噪声系数为 66 维。
 - **循环策略网络**：观测经验归一化 → `GRU(128)`（actor 一层、critic 两层）→ `ELU MLP(128, 64)` → 每个动作的均值和 `log_std`（各 6 维）。采用 rsl_rl 原生 `HeteroscedasticGaussianDistribution`，各维独立采样，标准差限制为 `[0.02, 1.0]`；根据观测与循环历史学习探索强度，不硬编码入孔阶段。评估和 TorchScript/ONNX 导出仍只使用 6 维均值动作。
   不再维护独立的全局 std 参数；`init_std` 只用于新网络的输出层初始化。日志 `Mean action std` 是最后一次策略分布计算中 std 张量的整体均值，不是按入孔阶段统计的 rollout 均值。
 - **搜索训练网络**：actor 和 critic 均使用 [insertion/model.py](./insertion/model.py) 的 `SkipRNNModel`：actor 使用一层 `GRU(256)`，critic 使用两层。归一化观测经过 GRU，输出与当前观测拼接 → `ELU MLP(256, 128)`。GRU 用 chrono 初始化（更新门偏置 $\log U(1, 499)$，初始记忆时间常数铺满 2–500 步），输出不加 LayerNorm；默认初始化的更新门约 0.5，记忆只有约 2 步。critic 也需记忆：只看当前特权状态的 MLP critic 在部分可观测任务中有偏，两次训练均崩塌。
@@ -223,8 +223,8 @@ X/Y 位置和三个旋转分量随 `difficulty` 缩放，Z 高度不缩放。
     end
     subgraph C["Critic（仅训练）"]
       direction TB
-      co["特权观测 63 维"] --> cn["经验归一化"] --> cg["GRU 256 × 2 层"]
-      cn -->|跳连| cc(("拼接 319"))
+      co["特权观测 66 维"] --> cn["经验归一化"] --> cg["GRU 256 × 2 层"]
+      cn -->|跳连| cc(("拼接 322"))
       cg --> cc --> cm["ELU MLP 256, 128"] --> v(["价值 V"])
     end
   ```
@@ -261,7 +261,7 @@ X/Y 位置和三个旋转分量随 `difficulty` 缩放，Z 高度不缩放。
 - **放开（φ ≤ 1）**：噪声回合系数 s 在 `[0, φ0]` 均匀采样，乘到逐步观测噪声、回合固定误差、振动与阶跃偏置上；回合间隙在 `[c(φ1), 2.0 mm]` 对数均匀采样，c 在 `2.0 mm` 与目标 `0.10 mm` 间对数插值。
 - **收拢（φ > 1）**：难侧已满，易侧边界向难侧移动——s 的下限为 `φ0-1`，间隙上限为 `c(φ1-1)`；φ = 2 时整维钉在最难值（s = 1、间隙 `0.10 mm`）。s = 1 时噪声与误差本身仍在零附近到满幅间随机，只是不再有整体更安静的回合。
 - **全局 `difficulty` = 各形状 min(φ0, 1)**：初始 X/Y（±20 mm × difficulty）、倾斜、yaw、刚度、阻尼、摩擦、枢轴、凸沿与困难初态概率都按它缩放，最慢形状决定所有形状的初始范围；这些量无回合级系数，difficulty = 1 即全幅均匀分布，无需收拢。
-- **调节**：50% 回合为边界回合（每维约 25% 回合在难侧训练），一维钉在难侧边界（s = min(φ0, 1) 或间隙 c(φ1)），另一维照常采样；`curriculum/success/<形状>` 为含边界回合在内的全部回合成功率，仅用于显示和自适应采样；每形状每维累计 200 个边界回合后，成功率 > 0.8 时 φ += 0.05，< 0.5 时 φ -= 0.05（先回退收拢、再回退放开）。课程中途变化或困难状态回放导致未钉在边界的回合不计入。
+- **调节**：50% 回合为边界回合（每维约 25% 回合在难侧训练），一维钉在难侧边界（s = min(φ0, 1) 或间隙 c(φ1)），另一维照常采样；`curriculum/success/<形状>` 为含边界回合在内的全部回合成功率，仅用于显示和自适应采样；每形状每维累计 200 个边界回合后，成功率 > 0.8 时 φ += 0.05，< 0.5 时 φ -= 0.05（先回退收拢、再回退放开）。边界回合仅按噪声系数/间隙是否匹配当前边界筛选：课程中途变化或困难状态回放导致间隙不再匹配当前边界时不计入间隙边界统计，其余困难状态回放（含噪声边界回合及间隙恰好匹配的回放）仍按其结局计入。
 
 
 ### 4.4 当前训练与独立诊断
@@ -319,7 +319,7 @@ micromamba run -n mj python -m real2sim.train_real2sim \
 # 每小时健康巡检：存活/停滞重启、开/关低通两档实机评估、最佳保存、停滞/过慢/退化自动调参与回滚
 nohup setsid micromamba run -n mj python -m real2sim.monitor --run runs/real2sim/stage10 &
 
-# 实机档评估（固定实测对象参数；--lowpass-off 评估无低通部署）
+# 实机档评估（固定实测对象与噪声分布，继承检查点的 terminate_on_overload 并输出峰值载荷与超载次数；--lowpass-off 评估无低通部署）
 micromamba run -n mj python -m real2sim.evaluate_real2sim \
   baseline=runs/releases/stage2-outer-xy-best-961/checkpoint.pt \
   new=runs/real2sim/stage10/best_real_checkpoint.pt --output runs/real2sim/eval_real

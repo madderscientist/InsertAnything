@@ -23,7 +23,7 @@ from rsl_rl.modules.normalization import EmpiricalNormalization
 from rsl_rl.utils import check_nan
 
 from .config import InsertionCfg
-from .env import InsertionEnv
+from .env import CURRICULUM_TRUNCATION, InsertionEnv
 from .model import SKIP_RNN_MODEL, SkipRNNModel
 from .ppo import SMOOTH_PPO, SmoothPPO
 from train import (ContinuousRunner, LiveInsertionEnv, TrainingStopped, atomic_json,
@@ -127,6 +127,10 @@ def global_logging_step(env: InsertionEnv, rewards: torch.Tensor, dones: torch.T
         reasons = extras["terminal"]["reason"][offset:offset+group.n]
         counts.extend(((ended & (reasons == 1)).float().sum(), ended.float().sum()))
         offset += group.n
+    natural_ended = dones & (extras["terminal"]["reason"] != CURRICULUM_TRUNCATION)
+    hard = extras["terminal"]["hard_start"] & natural_ended
+    counts.extend((natural_ended.float().sum(), hard.float().sum(),
+                   (hard & (extras["terminal"]["reason"] == 1)).float().sum()))
     stats = torch.stack([extras["log"][key] for key in keys]+counts)
     dist.all_reduce(stats)
     logs = {key: stats[i]/dist.get_world_size() for i, key in enumerate(keys)}
@@ -134,6 +138,11 @@ def global_logging_step(env: InsertionEnv, rewards: torch.Tensor, dones: torch.T
         successes, episodes = stats[len(keys)+2*i:len(keys)+2*i+2]
         if env.noise_curriculum is None and episodes > 0:
             logs[f"success/{group.shape}"] = successes/episodes
+    total_ended, total_hard, total_hard_success = stats[-3:]
+    if total_ended > 0:
+        logs["episode/hard_start_fraction"] = total_hard / total_ended
+    if total_hard > 0:
+        logs["episode/hard_start_success"] = total_hard_success / total_hard
     return outcomes[:, 0], outcomes[:, 1].bool(), {"log": logs}
 
 

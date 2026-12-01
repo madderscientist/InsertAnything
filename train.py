@@ -153,8 +153,10 @@ def environment_config(args: argparse.Namespace) -> InsertionCfg:
     )
 
 
-def contract(cfg: InsertionCfg) -> dict:
+def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
     lowpass_required = cfg.target_lowpass and cfg.target_lowpass_off_probability < 1
+    actor_cfg = (runner or runner_config())["actor"]
+    hidden_state = [actor_cfg.get("rnn_num_layers", 1), "batch", actor_cfg.get("rnn_hidden_dim", 128)]
     if cfg.wrench_bias_distribution == "uniform_magnitude":
         bias_contract = {
             "force_bias_max_magnitude_n": cfg.force_bias,
@@ -182,7 +184,7 @@ def contract(cfg: InsertionCfg) -> dict:
             "reset": "replicate initial noisy position error; no history across episodes",
             "clock": "policy-step length only; reads and graph capture do not advance history",
             "quaternion_and_wrench": "current",
-            "critic": "clean and current; 57 dimensions",
+            "critic": "clean and current",
         },
         "position_error": (
             "historical target minus estimated tip, in fixed hole axes; see position_observation_delay"
@@ -268,7 +270,7 @@ def contract(cfg: InsertionCfg) -> dict:
         "workspace_z_low_m": -cfg.hole_depth_m * cfg.scale,
         "workspace_z_high_m": cfg.workspace_z_max_m * cfg.scale,
         "max_tilt_rad": 0.6108652381980153,
-        "hidden_state": [2, "batch", 128],
+        "hidden_state": hidden_state,
         "training_shapes": list(cfg.shapes),
         "initial_tip_position": {
             "xy_half_range_m": cfg.initial_xy,
@@ -299,7 +301,8 @@ def contract(cfg: InsertionCfg) -> dict:
             "dead_zones": False,
             "cost": "existing coefficients times squared clamped [0,1] normalized loads",
             "before_insertion": "existing full force/moment norms with configured dead zones",
-            "safety": "unchanged full raw force/moment substep peaks",
+            "safety": ("terminate_on_overload uses full raw force/moment substep peaks; "
+                       "non-terminating step overload penalty/hold-reset applies the same inserted z_weight to hole Fz"),
         },
         "reward_adaptations": (
             "negative dt-scaled running costs; decoupled XY/Z distance; "
@@ -359,8 +362,8 @@ def contract(cfg: InsertionCfg) -> dict:
         "hard_state_reset": {
             "probability": cfg.hard_state_reset_probability,
             "training_only": True,
-            "buffer": ("per-shape ring of 4096 true-tip poses sampled from in-contact, not-yet-at-goal states "
-                       "after >=0.5 s of an episode; 8 random environments probed per policy step"),
+            "buffer": ("per-shape ring of 4096 true-tip poses sampled from in-contact states at plate/mouth "
+                       "(tip_z > -1 mm) after >=2.0 s of an episode; 8 random environments probed per policy step"),
             "restore": ("true tip pose and orientation only; fresh episode randomization, zero velocity, "
                         "zero GRU state; lifted above new rough terrain unless inside the hole opening"),
         },
@@ -833,7 +836,7 @@ def resize_training(output: Path, envs_per_shape: int) -> None:
         "to_envs_per_shape": envs_per_shape,
         "retained": ["actor", "critic", "normalization", "optimizer", "curriculum"],
     })
-    metadata.update(environment=asdict(cfg), contract=contract(cfg))
+    metadata.update(environment=asdict(cfg), contract=contract(cfg, metadata.get("runner")))
     metadata.pop("adaptive_sampling_state", None)
     atomic_json(output / "config.json", metadata)
     logging.warning("Resize prepared; requesting a graceful handoff from worker PID %d.", pid)
@@ -871,7 +874,7 @@ def adapt_training_layout(output: Path, iteration: int) -> bool:
         atomic_json(output / "config.json", metadata)
         return False
     updated = replace(cfg, shape_env_counts=counts)
-    metadata.update(environment=asdict(updated), contract=contract(updated))
+    metadata.update(environment=asdict(updated), contract=contract(updated, metadata.get("runner")))
     atomic_json(output / f"sampling_{iteration}.json", {
         **state, "shapes": cfg.shapes, "from": cfg.environment_counts, "to": counts,
     })
@@ -905,7 +908,7 @@ def supervise(args: argparse.Namespace) -> None:
         config = runner_config(args.steps)
         config["save_interval"] = 1
         metadata = {
-            "environment": asdict(cfg), "runner": config, "contract": contract(cfg),
+            "environment": asdict(cfg), "runner": config, "contract": contract(cfg, config),
             "simulation_devices": args.simulation_devices or [args.device],
             "collection_backend": "distributed" if args.distributed_ppo else "serial",
         }
@@ -992,7 +995,7 @@ def run_finite(args: argparse.Namespace) -> None:
     torch.manual_seed(args.seed)
     cfg = environment_config(args)
     config = runner_config(args.steps)
-    metadata = {"environment": asdict(cfg), "runner": config, "contract": contract(cfg),
+    metadata = {"environment": asdict(cfg), "runner": config, "contract": contract(cfg, config),
                 "simulation_devices": args.simulation_devices or [args.device],
                 "collection_backend": "distributed" if args.distributed_ppo else "serial"}
     validate_training_layout(metadata, args.device)
@@ -1004,9 +1007,17 @@ def run_finite(args: argparse.Namespace) -> None:
         return
     env = InsertionEnv(cfg, args.device,
                        None if args.simulation_devices is None else tuple(args.simulation_devices))
+    env.curriculum_rollout_steps = config["num_steps_per_env"]
     runner = make_runner(env, config, str(args.output))
     runner.learn(args.iterations)
-    runner.save(str(args.output / "checkpoint.pt"), infos=metadata)
+    env.advance_noise_curriculum()
+    saved_infos = {
+        **metadata,
+        "progress": {"policy_steps": env.policy_steps, "transitions": env.total_transitions},
+    }
+    if env.noise_curriculum is not None:
+        saved_infos["noise_curriculum_state"] = env.noise_curriculum.state_dict()
+    runner.save(str(args.output / "checkpoint.pt"), infos=saved_infos)
 
 
 def main() -> None:
@@ -1104,7 +1115,7 @@ def main() -> None:
                         help="episode-fixed uniform 0/1-policy-frame actor position delay")
     parser.add_argument("--inserted-load-cost",
                         action=argparse.BooleanOptionalAction, default=True,
-                        help="below true tip center z=-4mm, penalize hole XY force and all moments without dead zones")
+                        help="below true tip center z=-3mm, penalize hole XY force and all moments without dead zones")
     parser.add_argument("--check-seconds", type=float, default=300)
     parser.add_argument("--stall-seconds", type=float, default=900)
     parser.add_argument("--stop-grace-seconds", type=float, default=180)
