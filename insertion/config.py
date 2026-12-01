@@ -160,6 +160,11 @@ class InsertionCfg:
     search_map: bool = False
     # actor 观测末尾追加上一步实际执行的动作（含探索噪声），使接触力响应可归因于对象而非噪声
     action_observation: bool = False
+    # 稀疏奖励：成功 1 - w·用时/回合时长，超时 0，过载/越界/仿真失败 -safety_failure_penalty
+    sparse_reward: bool = False
+    sparse_time_weight: float = 0.5
+    # >0 时每个回合时长将全部环境同时重置，相邻该数量的环境复制同一初始状态与对象参数（GRPO 分组）
+    reset_group_size: int = 0
     # 势函数整形系数 c：Φ = c Σ P0 (1 - e^s)，奖励 γΦ' - Φ，终止时 Φ' = 0，整回合折扣和为零
     search_coverage_reward: float = 0.0
     # >0 时每回合先验宽度在 [min, max] 对数均匀采样、与噪声尺度脱钩；0 按误差分布×噪声尺度
@@ -318,6 +323,11 @@ class InsertionCfg:
             raise ValueError("target low-pass natural frequencies must be finite and positive")
         if self.success_hold_steps < 1 or self.curriculum_steps < 1:
             raise ValueError("success hold and curriculum horizon must be positive")
+        if self.sparse_reward and (not self.terminate_on_overload or not 0 <= self.sparse_time_weight < 1):
+            raise ValueError("sparse reward requires overload termination and a time weight in [0, 1)")
+        if type(self.reset_group_size) is not int or self.reset_group_size < 0 or (
+                self.reset_group_size and (not self.enable_timeout or self.adaptive_sampling)):
+            raise ValueError("grouped resets require a nonnegative size, episode timeouts and fixed shape counts")
         noise = (self.initial_xy, self.initial_tilt, self.initial_yaw, self.position_bias,
                  self.tip_calibration_error, self.grasp_position_error, self.sensor_rotation_error,
                  self.rotation_bias,
@@ -426,7 +436,7 @@ class InsertionCfg:
                                                         self.moment_rate_reference_nm)):
             raise ValueError("load rate references must be finite and positive")
         # 卡住时随时可零动作悬停至终止，失败罚分只需超过这条退路的成本即可杜绝自杀
-        if self.safety_failure_penalty <= self.hold_cost_bound:
+        if not self.sparse_reward and self.safety_failure_penalty <= self.hold_cost_bound:
             raise ValueError("safety failure penalty must exceed the discounted cost of holding still until termination")
         if not math.isfinite(self.impedance_walk_fraction) or not 0 <= self.impedance_walk_fraction < 1:
             raise ValueError("impedance walk fraction must be finite and in [0, 1)")

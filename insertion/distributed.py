@@ -85,7 +85,7 @@ def global_advantages(raw: torch.Tensor) -> torch.Tensor:
 class SharedPPO(SmoothPPO):
     def compute_returns(self, obs: TensorDict) -> None:
         super().compute_returns(obs)
-        if not self.normalize_advantage_per_mini_batch:
+        if not self.normalize_advantage_per_mini_batch and not self.group_size:
             self.storage.advantages = global_advantages(self.storage.returns-self.storage.values)
 
 

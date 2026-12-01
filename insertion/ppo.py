@@ -1,5 +1,6 @@
 """循环 PPO + 空中力旋量观测平滑正则：抑制策略对悬空时自身惯性/振动力波动的反应"""
 
+import copy
 import math
 from typing import Literal
 
@@ -8,6 +9,7 @@ import torch.nn as nn
 from rsl_rl.algorithms import PPO
 from rsl_rl.utils import unpad_trajectories
 
+from .env import CURRICULUM_TRUNCATION
 from .search_map import ERASE_MAX, MAP_BATCH, MAP_KEYS, MAP_NLL, MapHead, erase_nll
 from .spatial_memory import HEIGHT_TARGET, REPLAY
 
@@ -25,7 +27,7 @@ class SmoothPPO(PPO):
     def __init__(self, actor, critic, *args, smooth_coef: float = 0.0, smooth_force_std: float = 0.5,
                  smooth_moment_std: float = 0.05, phase_coef: float = 0.0, phase_learning_rate: float = 1e-3,
                  map_coef: float = 0.0, map_learning_rate: float = 1e-3, height_coef: float = 0.0,
-                 stiffness_coef: float = 0.0, stiffness_learning_rate: float = 1e-3,
+                 stiffness_coef: float = 0.0, stiffness_learning_rate: float = 1e-3, reference_coef: float = 0.0,
                  actor_min_lr: float = DEFAULT_ACTOR_MIN_LR, critic_learning_rate: float | Literal["actor"] = "actor",
                  **kwargs) -> None:
         if not 0 < actor_min_lr <= 1e-2:
@@ -44,6 +46,12 @@ class SmoothPPO(PPO):
         super().__init__(actor, critic, *args, **kwargs)
         if self.rnd or self.symmetry:
             raise ValueError("SmoothPPO does not support RND or symmetry extensions")
+        # 冻结的参考策略：须在注册记忆钩子前复制，权重在 load 时取自检查点
+        self.reference_coef = reference_coef
+        self.reference = copy.deepcopy(self._raw_actor).requires_grad_(False) if reference_coef > 0 else None
+        # 由 runner 按环境的成组重置设置；>0 时以组内回合回报的相对值作优势，不用 critic
+        self.group_size = 0
+        self.group_stats: dict[str, float] = {}
         self.smooth_coef = smooth_coef
         self.actor_min_lr = actor_min_lr
         critic_lr = self.learning_rate if follows_actor else critic_learning_rate
@@ -93,10 +101,19 @@ class SmoothPPO(PPO):
                 start += len(group["params"])
             loaded_dict = {**loaded_dict, "optimizer_state_dict": {**saved, "param_groups": regrouped}}
         loaded = super().load(loaded_dict, load_cfg, strict)
+        if self.reference is not None:
+            # 从普通检查点进入本阶段时以当前 actor 为参考，之后随检查点保存不再漂移
+            self.reference.load_state_dict(loaded_dict.get("reference_state_dict", loaded_dict["actor_state_dict"]))
         self.apply_adaptive_rate()
         for group, rate in zip(self.optimizer.param_groups[self.num_adaptive_groups:], self.fixed_rates, strict=True):
             group["lr"] = rate
         return loaded
+
+    def save(self) -> dict:
+        saved = super().save()
+        if self.reference is not None:
+            saved["reference_state_dict"] = self.reference.state_dict()
+        return saved
 
     def store_memory(self, module, inputs, output) -> None:
         del module, inputs
@@ -140,6 +157,8 @@ class SmoothPPO(PPO):
     def process_env_step(self, obs, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
         # 采样期间冻结归一化，否则存储的旧策略与更新时重算的不一致；整批在 update 末尾合并
         del obs
+        if self.group_size:
+            self.track_episodes(rewards, dones, extras)
         self.transition.rewards = rewards.clone()
         self.transition.dones = dones
         if "time_outs" in extras:
@@ -149,6 +168,38 @@ class SmoothPPO(PPO):
         self.transition.clear()
         self.actor.reset(dones)
         self.critic.reset(dones)
+
+    def track_episodes(self, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
+        # 环境在每轮采样起点成组重置，只统计每个环境的首个回合；其后自动重开的回合不成组，优势置零
+        step = self.storage.step
+        if step == 0:
+            steps, envs = self.storage.num_transitions_per_env, rewards.shape[0]
+            self.step_open = torch.zeros(steps, envs, device=self.device)
+            self.episode_open = torch.ones(envs, dtype=torch.bool, device=self.device)
+            self.episode_return = torch.zeros(envs, device=self.device)
+            self.episode_complete = torch.zeros(envs, dtype=torch.bool, device=self.device)
+        open_ = self.episode_open
+        self.step_open[step] = open_.float()
+        self.episode_return += rewards * open_
+        natural = extras["terminal"]["reason"] != CURRICULUM_TRUNCATION
+        self.episode_complete |= dones & open_ & natural
+        self.episode_open = open_ & ~dones
+
+    def compute_returns(self, obs) -> None:
+        if not self.group_size:
+            super().compute_returns(obs)
+            return
+        returns = self.episode_return.view(-1, self.group_size)
+        # 组内任一回合未自然结束（课程截断）则整组作废
+        usable = self.episode_complete.view(-1, self.group_size).all(1, keepdim=True)
+        relative = (returns - returns.mean(1, keepdim=True)) * usable
+        spread = relative.abs().amax(1) > 1e-6
+        scale = relative[usable.expand_as(relative)].std() if bool(usable.sum() > 1) else relative.new_tensor(0.)
+        advantage = relative.flatten() / scale.clamp_min(1e-3)
+        self.storage.advantages = (self.step_open * advantage).unsqueeze(-1)
+        self.group_stats = {"group_return": float(returns[usable.expand_as(returns)].mean()) if bool(usable.any())
+                            else 0., "group_signal": float(spread.float().mean()),
+                            "group_usable": float(usable.float().mean())}
 
     def smooth_loss(self, batch, clean_mean: torch.Tensor) -> torch.Tensor:
         # 仅在悬空步扰动力旋量观测，并只在悬空输出步惩罚动作均值变化；接触时对力的响应不受约束
@@ -167,7 +218,7 @@ class SmoothPPO(PPO):
     def update(self) -> dict[str, float]:
         totals = {"value": 0., "surrogate": 0., "entropy": 0., "smooth": 0., "kl": 0.,
                   "phase": 0., "phase_accuracy": 0., "map": 0., "map_gain": 0.,
-                  "stiffness": 0., "stiffness_residual": 0.}
+                  "stiffness": 0., "stiffness_residual": 0., "reference_kl": 0.}
         generator = (self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
                      if self.actor.is_recurrent or self.critic.is_recurrent
                      else self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs))
@@ -190,7 +241,9 @@ class SmoothPPO(PPO):
             self.actor(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[0],
                        stochastic_output=True)
             actions_log_prob = self.actor.get_output_log_prob(batch.actions)
-            values = self.critic(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[1])
+            # 成组优势不用 critic：传入存储值使值损失为常数、critic 不更新
+            values = (batch.values if self.group_size else
+                      self.critic(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[1]))
             distribution_params = self.actor.output_distribution_params
             entropy = self.actor.output_entropy
             clean_mean = self.actor.output_mean
@@ -226,6 +279,14 @@ class SmoothPPO(PPO):
             else:
                 value_loss = (batch.returns - values).pow(2).mean()
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
+            reference_kl = torch.zeros((), device=self.device)
+            if self.reference is not None:
+                with torch.no_grad():
+                    self.reference(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[0],
+                                   stochastic_output=True)
+                reference_kl = self.actor.get_kl_divergence(
+                    self.reference.output_distribution_params, distribution_params).mean()
+                loss = loss + self.reference_coef * reference_kl
             # 须在平滑正则再次前向覆盖 memory 之前计算
             phase = phase_accuracy = torch.zeros((), device=self.device)
             if self.phase_coef > 0:
@@ -268,6 +329,7 @@ class SmoothPPO(PPO):
             totals["map_gain"] += map_gain.item()
             totals["stiffness"] += stiffness.item()
             totals["stiffness_residual"] += stiffness_residual.item()
+            totals["reference_kl"] += reference_kl.item()
         self.spatial_start = None
         self.storage.observations.update(maps)
         observations = self.storage.observations.flatten(0, 1)
@@ -275,4 +337,4 @@ class SmoothPPO(PPO):
         self.critic.update_normalization(observations)
         self.storage.clear()
         updates = self.num_learning_epochs * self.num_mini_batches
-        return {key: value / updates for key, value in totals.items()}
+        return {**{key: value / updates for key, value in totals.items()}, **self.group_stats}

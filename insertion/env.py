@@ -847,6 +847,20 @@ class PlantGroup:
             self.reset_state(ids)
             self.finish_reset()
 
+    def reset_grouped(self, size: int) -> None:
+        """全部重置后每 size 个相邻环境复制组内首个的状态；组内只剩策略采样与过程噪声不同"""
+        if self.n % size:
+            raise ValueError(f"{self.n} environments of {self.shape} are not divisible into groups of {size}")
+        leaders = torch.arange(self.n, device=self.device) // size * size
+        with self.warp_on_current_stream():
+            saved = [(t, t.clone(), dim) for t, dim in self.per_env_state()]
+            self.reset_state(self.everyone)
+            # 只复制重置改写过的张量；索引表、困难状态环形缓冲等恰好长为 n 的张量不动
+            for t, old, dim in saved:
+                if not torch.equal(t, old):
+                    t.copy_(t.index_select(dim, leaders))
+            self.finish_reset()
+
     def reset_masked(self, done: torch.Tensor) -> None:
         cfg = self.cfg
         if cfg.rough_surface or cfg.initial_plane_margin:
@@ -1687,16 +1701,21 @@ class PlantGroup:
         done = success | excessive | escaped | timeout
         success = success & ~excessive & ~escaped
         radius = self.opening_radius if cfg.shape_randomization else self.geometry.radius
-        terms = completion_cost_terms(
-            cfg, xy, z_disp, -self.goal[:, 2], radius, tilt, yaw,
-            self.wrench, actions, self.last_action, success, excessive | escaped, timeout,
-            tip_center_z=tip_center_z, hole_force=rotate(q, self.wrench[:, :3]),
-            stagnation=stagnation,
-            in_contact=(getattr(self, "step_peak_contact", step_force) > CONTACT_THRESHOLD_N),
-            overloaded=None if cfg.terminate_on_overload else overloaded,
-            # 回合首步没有上一步读数
-            wrench_change=(None if last_raw_wrench is None
-                           else (self.raw_wrench - last_raw_wrench) * (self.length > 1).unsqueeze(-1)))
+        if cfg.sparse_reward:
+            elapsed = self.length / math.ceil(cfg.episode_seconds / 0.02)
+            terms = {"success": success.float() * (1 - cfg.sparse_time_weight * elapsed),
+                     "safety_failure_penalty": -cfg.safety_failure_penalty * (excessive | escaped).float()}
+        else:
+            terms = completion_cost_terms(
+                cfg, xy, z_disp, -self.goal[:, 2], radius, tilt, yaw,
+                self.wrench, actions, self.last_action, success, excessive | escaped, timeout,
+                tip_center_z=tip_center_z, hole_force=rotate(q, self.wrench[:, :3]),
+                stagnation=stagnation,
+                in_contact=(getattr(self, "step_peak_contact", step_force) > CONTACT_THRESHOLD_N),
+                overloaded=None if cfg.terminate_on_overload else overloaded,
+                # 回合首步没有上一步读数
+                wrench_change=(None if last_raw_wrench is None
+                               else (self.raw_wrench - last_raw_wrench) * (self.length > 1).unsqueeze(-1)))
         self.last_reward_terms = terms
         reward = torch.stack(list(terms.values())).sum(0)
         self.last_action.copy_(actions)
@@ -1715,6 +1734,9 @@ class PlantGroup:
 
 
 class InsertionEnv(VecEnv):
+    reset_group_size = 0
+    group_step = 0
+
     def __init__(self, cfg: InsertionCfg, device: str = "cuda:0",
                  simulation_devices: tuple[str, ...] | None = None):
         self.cfg: dict[str, Any] = asdict(cfg)
@@ -1765,6 +1787,15 @@ class InsertionEnv(VecEnv):
         self.search_map = SearchMap(self.num_envs, device) if cfg.search_map else None
         self.map_generator = torch.Generator(device=device).manual_seed(cfg.seed + 7919)
         self.reset_search_map(torch.ones(self.num_envs, dtype=torch.bool, device=device))
+        self.reset_group_size = cfg.reset_group_size
+        self.reset_groups()
+
+    def reset_groups(self) -> None:
+        """成组重置全部环境并重新开始计步；每满一个回合时长由 step 再次触发"""
+        self.group_step = 0
+        if self.reset_group_size:
+            for group in self.groups:
+                group.reset_grouped(self.reset_group_size)
 
     def reset_search_map(self, mask: torch.Tensor) -> None:
         if self.search_map is None:
@@ -1967,6 +1998,12 @@ class InsertionEnv(VecEnv):
             rewards = rewards + coverage
         terminal = {key: torch.cat([r[2][key].to(self.device) for r in results])
                     for key in results[0][2]}
+        self.group_step += 1
+        regroup = bool(self.reset_group_size) and self.group_step >= self.max_episode_length
+        if regroup:
+            # 未结束的（先结束后自动重开的）回合按截断结算，不计成败
+            terminal["reason"] = torch.where(dones, terminal["reason"], CURRICULUM_TRUNCATION)
+            dones = torch.ones_like(dones)
         if self.noise_curriculum is not None:
             episode_scales = torch.cat([g.episode_noise_scale.to(self.device) for g in self.groups])
             episode_clearances = torch.cat([g.shape_params[:, 3].to(self.device) for g in self.groups])
@@ -1982,7 +2019,8 @@ class InsertionEnv(VecEnv):
             clearance_ok = torch.isclose(episode_clearances, clearance_target, rtol=0., atol=1e-9)
             if isinstance(self.noise_curriculum, ADRCurriculum):
                 # 普通回合两维本就随机；边界回合按噪声/间隙是否匹配当前边界筛选（困难回放仅在间隙不再匹配时排除）
-                eligible = (probes == 0) | ((probes == 1) & scale_ok) | ((probes == 2) & clearance_ok)
+                eligible = (((probes == 0) | ((probes == 1) & scale_ok) | ((probes == 2) & clearance_ok))
+                            & (terminal["reason"] != CURRICULUM_TRUNCATION))
             else:
                 eligible = scale_ok & clearance_ok & (terminal["reason"] != CURRICULUM_TRUNCATION)
             terminal["curriculum_boundary"] = probes
@@ -2021,8 +2059,11 @@ class InsertionEnv(VecEnv):
                 if float(hard_count) > 0:
                     logs["episode/hard_start_success"] = (
                         (hard & (terminal["reason"] == 1)).float().sum() / hard_count)
-        self.concurrent_groups(lambda g, x: g.reset_masked(x[0]) if x[1] else None,
-                               list(zip(dones_by_group, active)))
+        if regroup:
+            self.reset_groups()
+        else:
+            self.concurrent_groups(lambda g, x: g.reset_masked(x[0]) if x[1] else None,
+                                   list(zip(dones_by_group, active)))
         if self.search_map is not None:
             logs.update(self.search_map.metrics)
             self.reset_search_map(dones)

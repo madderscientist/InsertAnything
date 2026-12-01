@@ -612,6 +612,11 @@ class ContinuousRunner(OnPolicyRunner):
         self.alg.search_map = env.search_map
         self.output, self.metadata = output, metadata
         self.env.curriculum_rollout_steps = config["num_steps_per_env"]
+        if env.reset_group_size:
+            # 每轮采样恰好是一次成组重置到下一次之间的完整回合
+            if config["num_steps_per_env"] != env.max_episode_length or self.alg.normalize_advantage_per_mini_batch:
+                raise ValueError("group advantages need one full episode per rollout and global normalization")
+            self.alg.group_size = env.reset_group_size
         self.stop_requested = False
         self.last_saved = None
 
@@ -802,7 +807,11 @@ def restore_environment_progress(env: InsertionEnv, cfg: InsertionCfg, saved: di
         seed = cfg.seed + (index*world_size + rank)*10007 + env.policy_steps + attempt
         group.generator.manual_seed(seed)
         group.walk_generator.manual_seed(seed + 500003)
-        group.reset(torch.arange(group.n, device=group.device))
+        if cfg.reset_group_size:
+            group.reset_grouped(cfg.reset_group_size)
+        else:
+            group.reset(torch.arange(group.n, device=group.device))
+    env.group_step = 0
     if cfg.search_map:
         env.reset_search_map(torch.ones(env.num_envs, dtype=torch.bool, device=env.device))
 
