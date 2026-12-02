@@ -26,7 +26,7 @@ from insertion import InsertionCfg, InsertionEnv, TRAIN_SHAPES, runner_config
 from insertion.config import REAL2SIM_FIELDS
 from insertion.curriculum import adaptive_environment_counts
 from insertion.model import GSDEDistribution
-from insertion.env import CURRICULUM_TRUNCATION, capture_graph
+from insertion.env import CURRICULUM_TRUNCATION, PLANT_FEATURES, capture_graph
 
 
 def prepare_runner_config(config: dict) -> dict:
@@ -173,7 +173,8 @@ def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
             "wrench_bias_sampling": "independent uniform per axis at reset, fixed per episode; actor only",
         }
     return {
-        "version": 1, "actor_dimension": 19 if cfg.action_observation else 13, "action_dimension": 6,
+        "version": 1, "action_dimension": 6,
+        "actor_dimension": 13 + 6*cfg.action_observation + PLANT_FEATURES*cfg.privileged_actor,
         "policy_period_seconds": 0.02, "quaternion_order": "wxyz",
         "physics_cuda_graph": cfg.physics_cuda_graph,
         "observation_cuda_graph": cfg.observation_cuda_graph,

@@ -81,6 +81,7 @@ SIMULATION_FAILURE = 5
 CURRICULUM_TRUNCATION = 6
 CLEARANCE_RESET_HEIGHT_M = 0.002
 LOWPASS_OFF_MAX_RAD_S = 100.0
+PLANT_FEATURES = 52
 
 
 def lowpass_velocity(velocity: torch.Tensor, error: torch.Tensor,
@@ -263,6 +264,10 @@ class PlantGroup:
         self.sensor_offset = torch.tensor([0, 0, 0.03 * cfg.scale],
                                           device=device).repeat(self.n, 1)
         self.com_offset = torch.zeros(self.n, 3, device=device)
+        low, high, rot_low, rot_high = cfg.train_stiffness
+        self.plant_center = torch.tensor([math.log(low * high) / 2] * 3 + [math.log(rot_low * rot_high) / 2] * 3,
+                                         device=device)
+        self.stiction_scale = torch.tensor([3.] * 3 + [0.25] * 3, device=device)
         self.identity = torch.tensor([1., 0, 0, 0], device=device).expand(self.n, 4)
         self.goal = torch.zeros(self.n, 3, device=device)
         self.length = torch.zeros(self.n, device=device, dtype=torch.long)
@@ -1393,6 +1398,21 @@ class PlantGroup:
             advanced[:, None, None], history, self.position_history))
         self.position_history_length.copy_(self.length)
 
+    def plant_features(self) -> torch.Tensor:
+        # 各项按典型量级缩放到 O(1)，热启动时新增维归一化统计取 0/1
+        s = self.cfg.scale
+        features = torch.cat((
+            self.k.log() - self.plant_center, self.damping_ratio - 1,
+            self.apparent_mass.log(), self.mass.log(), (self.inertia / (0.003 * s**2)).log(),
+            self.down_mass - 0.65, (self.down_inertia / (1e-3 * s**2)).clamp_min(1e-6).log(),
+            self.com_offset / (0.1 * s), self.sensor_offset / (0.1 * s),
+            self.lowpass_off.float(), self.lowpass_omega / 100, self.lowpass_zeta - 1,
+            self.delay.float().unsqueeze(-1), self.pivot / (0.05 * s), self.stiction / self.stiction_scale,
+            self.wall_friction.unsqueeze(-1) / 2, self.slip_amplitude / (0.001 * s),
+            self.slip_omega.unsqueeze(-1) / (2 * math.pi * 6), quat_rotvec(self.gain_q)), -1)
+        assert features.shape[-1] == PLANT_FEATURES
+        return features
+
     def observations_from_noise(self, noise: torch.Tensor, position_noise: torch.Tensor,
                                 rotation_noise: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         pos, q, v, omega = self.state()
@@ -1408,6 +1428,8 @@ class PlantGroup:
             obs = torch.cat((delayed, obs[:, 3:]), dim=-1)
         if self.cfg.action_observation:
             obs = torch.cat((obs, self.last_action), -1)
+        if self.cfg.privileged_actor:
+            obs = torch.cat((obs, self.plant_features()), -1)
         clean = actor_observation(true_tip, q, self.goal, self.identity, self.raw_wrench)
         shape_id = torch.nn.functional.one_hot(
             torch.full((self.n,), ALL_SHAPES.index(self.shape), device=self.device),

@@ -2,10 +2,12 @@
 
 from argparse import Namespace
 from dataclasses import asdict, replace
+import json
 import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from rsl_rl.storage import RolloutStorage
 from tensordict import TensorDict
@@ -16,10 +18,11 @@ import warp as wp
 from evaluate import load_checkpoint
 from export_policy import export, export_onnx
 from insertion import InsertionCfg, InsertionEnv
-from insertion.env import warp_stream
+from insertion.env import PLANT_FEATURES, warp_stream
 from insertion.model import CHRONO_MAX_STEPS, GSDE_DISTRIBUTION, MinGRU, SkipRNNModel
 from insertion.ppo import SmoothPPO
 from insertion.transforms import rotate, tip_pose
+from search_prior import start_teacher
 from search_prior.train_search import SEARCH_SHAPES, search_runner
 from train import ContinuousRunner, atomic_json, contract, resume_training
 
@@ -261,6 +264,40 @@ class SearchPriorTests(unittest.TestCase):
             # 导出函数内部逐步校验 TorchScript/ONNX 与原模型的序列数值等价
             export(output / "checkpoint.pt", output / "jit", samples=100)
             export_onnx(output / "checkpoint.pt", output / "onnx", samples=100)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_teacher_start_keeps_policy_and_trains(self):
+        torch.set_num_threads(1)
+        cfg = InsertionCfg(envs_per_shape=4, shapes=("square",), episode_seconds=0.08, **SEARCH)
+        config = search_runner(Namespace(steps=4, rnn_hidden=64, rnn_layers=2, mini_batches=4,
+                                         gsde_resample_steps=25, phase_coef=0.1, phase_lr=1e-3,
+                                         search_map=False, map_coef=0.5, map_lr=1e-3))
+        with tempfile.TemporaryDirectory() as directory:
+            source, teacher = Path(directory) / "source", Path(directory) / "teacher"
+            source.mkdir()
+            metadata = {"environment": asdict(cfg), "runner": config, "contract": contract(cfg)}
+            atomic_json(source / "config.json", metadata)
+            ContinuousRunner(InsertionEnv(cfg, "cuda:0"), config, source, metadata).learn(1)
+            with patch("sys.argv", ["start_teacher", str(source), str(teacher)]):
+                start_teacher.main()
+            _, before = load_checkpoint(source / "checkpoint.pt", "cuda:0")
+            _, after = load_checkpoint(teacher / "checkpoint.pt", "cuda:0")
+            self.assertEqual(after.obs_dim, 13 + PLANT_FEATURES)
+            # 新增输入权重为零，任意特权特征下循环输出与源策略一致
+            with torch.inference_mode():
+                for _ in range(3):
+                    obs = torch.randn(5, 13, device="cuda:0")
+                    extra = torch.randn(5, PLANT_FEATURES, device="cuda:0")
+                    torch.testing.assert_close(after(TensorDict({"actor": torch.cat((obs, extra), -1)}, [5])),
+                                               before(TensorDict({"actor": obs}, [5])))
+            teacher_metadata = json.loads((teacher / "config.json").read_text())
+            teacher_cfg = InsertionCfg.from_checkpoint(teacher_metadata["environment"])
+            env = InsertionEnv(teacher_cfg, "cuda:0")
+            self.assertEqual(env.get_observations()["actor"].shape, (4, 13 + PLANT_FEATURES))
+            self.assertTrue(bool(torch.isfinite(env.get_observations()["actor"]).all()))
+            runner = ContinuousRunner(env, teacher_metadata["runner"], teacher, teacher_metadata)
+            resume_training(runner, teacher_cfg, 1)
+            runner.learn(1)
 
     def test_mingru_update_batch_matches_rollout_across_resets(self):
         # 更新时按回合切分、零初始化的整段计算，须与带异步复位的逐步 rollout 一致（复位后无残留记忆）

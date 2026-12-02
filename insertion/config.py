@@ -17,7 +17,7 @@ REAL2SIM_VALUES = {
     "action_change_cost_per_second": 0.2, "free_air_action_change_cost_per_second": 0.6,
     "action_cost_cap": 12.0,
     "stiction_force_z": 3.0, "stiction_moment_xy": 0.25, "stiction_reference_stiffness": 650.0,
-    "mass_min_kg": 0.08, "damping_ratio_min": 0.25, "plate_friction_min": 0.15,
+    "mass_min_kg": 0.08, "damping_ratio_min": 1.0, "plate_friction_min": 0.15,
     "down_mass_min_kg": 0.4, "down_mass_max_kg": 0.9,
     "sensor_tip_min_m": 0.18, "sensor_tip_max_m": 0.22,
     "com_fraction_min": 0.3, "com_fraction_max": 0.6, "com_lateral_m": 0.005,
@@ -160,6 +160,8 @@ class InsertionCfg:
     search_map: bool = False
     # actor 观测末尾追加上一步实际执行的动作（含探索噪声），使接触力响应可归因于对象而非噪声
     action_observation: bool = False
+    # 特权教师：actor 观测末尾追加执行与动力学参数（不含孔位、标定、几何与传感器偏置，观测噪声照常）
+    privileged_actor: bool = False
     # 稀疏奖励：成功 1 - w·用时/回合时长，超时 0，过载/越界/仿真失败 -safety_failure_penalty
     sparse_reward: bool = False
     sparse_time_weight: float = 0.5
