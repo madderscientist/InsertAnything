@@ -1736,6 +1736,7 @@ class PlantGroup:
 class InsertionEnv(VecEnv):
     reset_group_size = 0
     group_step = 0
+    group_first_outcome = None
 
     def __init__(self, cfg: InsertionCfg, device: str = "cuda:0",
                  simulation_devices: tuple[str, ...] | None = None):
@@ -1793,6 +1794,7 @@ class InsertionEnv(VecEnv):
     def reset_groups(self) -> None:
         """成组重置全部环境并重新开始计步；每满一个回合时长由 step 再次触发"""
         self.group_step = 0
+        self.group_first_outcome = None
         if self.reset_group_size:
             for group in self.groups:
                 group.reset_grouped(self.reset_group_size)
@@ -1837,6 +1839,20 @@ class InsertionEnv(VecEnv):
         if self.noise_curriculum is not None:
             self.curriculum_pending.append(outcomes)
 
+    def gather_grouped_curriculum(self, outcomes: torch.Tensor) -> torch.Tensor:
+        return outcomes
+
+    def record_grouped_outcomes(self, outcomes: torch.Tensor, regroup: bool) -> dict:
+        if self.group_first_outcome is None:
+            self.group_first_outcome = torch.zeros_like(outcomes)
+        first = self.group_first_outcome
+        first.copy_(torch.where((first[:, 1] == 0)[:, None], outcomes, first))
+        if not regroup:
+            return {}
+        self.record_curriculum_outcomes(self.gather_grouped_curriculum(first))
+        return self.advance_noise_curriculum()
+
+    @torch.inference_mode()
     def advance_noise_curriculum(self) -> dict:
         if self.noise_curriculum is None or not self.curriculum_pending:
             return {}
@@ -1844,24 +1860,30 @@ class InsertionEnv(VecEnv):
         batches = tuple(self.curriculum_pending)
         outcomes = torch.cat(batches)
         self.curriculum_pending.clear()
-        if self.curriculum_cohort is None:
+        grouped = getattr(self, "reset_group_size", 0) > 0
+        if grouped:
+            cohort = outcomes
+            seen = cohort[:, 3].bool() & cohort[:, 1].bool()
+            complete = True
+        elif self.curriculum_cohort is None:
             self.curriculum_cohort = torch.zeros_like(batches[0])
             self.curriculum_cohort_seen = torch.zeros(
                 len(batches[0]), dtype=torch.bool, device=outcomes.device)
             # 启动和恢复时物理环境都刚重置，首个队列从这些完整回合开始。
             self.curriculum_cohort_armed = torch.ones_like(self.curriculum_cohort_seen)
-        cohort = self.curriculum_cohort
-        seen = self.curriculum_cohort_seen
-        armed = self.curriculum_cohort_armed
-        assert seen is not None and armed is not None
-        # 每个环境只计入队列开始后才开始的首个回合，避免长失败回合被按时长加权采样
-        for batch in batches:
-            done = batch[:, 1].bool()
-            selected = done & batch[:, 3].bool() & armed & ~seen
-            cohort[selected] = batch[selected]
-            seen |= selected
-            armed |= done
-        complete = bool(seen.all())
+        if not grouped:
+            cohort = self.curriculum_cohort
+            seen = self.curriculum_cohort_seen
+            armed = self.curriculum_cohort_armed
+            assert seen is not None and armed is not None
+            # 每个环境只计入队列开始后才开始的首个回合，避免长失败回合被按时长加权采样
+            for batch in batches:
+                done = batch[:, 1].bool()
+                selected = done & batch[:, 3].bool() & armed & ~seen
+                cohort[selected] = batch[selected]
+                seen |= selected
+                armed |= done
+            complete = bool(seen.all())
         shapes = tuple(self.noise_curriculum.windows)
         recent = {}
         boundary = {}
@@ -1881,16 +1903,17 @@ class InsertionEnv(VecEnv):
         previous_scale = curriculum.scale
         previous_clearance = max(curriculum.clearance_for(s) for s in shapes)
         previous_difficulty = curriculum.difficulty
+        adr = isinstance(curriculum, ADRCurriculum)
         upgraded = curriculum.update(recent, boundary) if complete else False
         if complete:
-            seen.zero_()
-            armed.zero_()
+            if not grouped:
+                seen.zero_()
+                armed.zero_()
             for shape in shapes:
                 for name, values in zip(("noise", "clearance"), boundary[shape]):
                     if values:
                         logs[f"curriculum/boundary_success/{name}/{shape}"] = outcomes.new_tensor(
                             sum(values)/len(values), dtype=torch.float32)
-        adr = isinstance(curriculum, ADRCurriculum)
         if upgraded and adr:
             logging.info("ADR: difficulty %.2f -> %.2f, phi (noise, clearance) %s",
                          previous_difficulty, curriculum.difficulty, curriculum.phi)
@@ -1904,7 +1927,7 @@ class InsertionEnv(VecEnv):
                 self.noise_curriculum.difficulty, previous_scale, self.noise_curriculum.scale,
             )
         for group in self.groups:
-            self.apply_curriculum(group, defer_clearance=True)
+            self.apply_curriculum(group, defer_clearance=not grouped)
         logs["curriculum/clearance_mm"] = outcomes.new_tensor(
             max(curriculum.clearance_for(s) for s in shapes) * 1000, dtype=torch.float32)
         logs["curriculum/difficulty"] = outcomes.new_tensor(
@@ -1992,7 +2015,8 @@ class InsertionEnv(VecEnv):
         rewards = torch.cat([r[0].to(self.device) for r in results])
         dones = torch.cat([r[1].to(self.device) for r in results])
         coverage = None
-        if self.search_map is not None and self.groups[0].cfg.search_coverage_reward > 0:
+        if (self.search_map is not None and not self.groups[0].cfg.sparse_reward
+                and self.groups[0].cfg.search_coverage_reward > 0):
             after = torch.where(dones.bool(), 0., PPO_DISCOUNT * self.search_map.removed)
             coverage = self.groups[0].cfg.search_coverage_reward * (after - removed_before)
             rewards = rewards + coverage
@@ -2004,6 +2028,7 @@ class InsertionEnv(VecEnv):
             # 未结束的（先结束后自动重开的）回合按截断结算，不计成败
             terminal["reason"] = torch.where(dones, terminal["reason"], CURRICULUM_TRUNCATION)
             dones = torch.ones_like(dones)
+        curriculum_logs = {}
         if self.noise_curriculum is not None:
             episode_scales = torch.cat([g.episode_noise_scale.to(self.device) for g in self.groups])
             episode_clearances = torch.cat([g.shape_params[:, 3].to(self.device) for g in self.groups])
@@ -2025,10 +2050,13 @@ class InsertionEnv(VecEnv):
                 eligible = scale_ok & clearance_ok & (terminal["reason"] != CURRICULUM_TRUNCATION)
             terminal["curriculum_boundary"] = probes
             terminal["curriculum_eligible"] = eligible
-            if not self.curriculum_distributed:
-                self.record_curriculum_outcomes(torch.stack((
-                    self.curriculum_shape_ids, terminal["reason"], terminal["reason"] == 1,
-                    terminal["curriculum_eligible"], probes), dim=1))
+            if self.reset_group_size or not self.curriculum_distributed:
+                outcomes = torch.stack((self.curriculum_shape_ids, terminal["reason"], terminal["reason"] == 1,
+                                        terminal["curriculum_eligible"], probes), dim=1)
+                if self.reset_group_size:
+                    curriculum_logs = self.record_grouped_outcomes(outcomes, regroup)
+                else:
+                    self.record_curriculum_outcomes(outcomes)
         logs = {}
         logs["episode/simulation_failures"] = terminal["simulation_failure"].float().sum()
         ended = dones & (terminal["reason"] != CURRICULUM_TRUNCATION)
@@ -2078,8 +2106,10 @@ class InsertionEnv(VecEnv):
             logs["episode/stuck_over_30s_fraction"] = (self.episode_length_buf > 1500).float().mean()
         if self.noise_curriculum is not None:
             logs.pop("curriculum/noise_scale")
-            if not self.curriculum_distributed and self.policy_steps % self.curriculum_rollout_steps == 0:
+            if not self.reset_group_size and not self.curriculum_distributed and (
+                    self.policy_steps % self.curriculum_rollout_steps == 0):
                 logs.update(self.advance_noise_curriculum())
+            logs.update(curriculum_logs)
         # 任务超时为失败，仅因课程几何切换而截断的回合自举。
         return self.get_observations(), rewards, dones, {
             "time_outs": terminal["reason"] == CURRICULUM_TRUNCATION,

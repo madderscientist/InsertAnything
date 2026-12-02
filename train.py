@@ -25,6 +25,7 @@ from rsl_rl.utils.logger import Logger
 from insertion import InsertionCfg, InsertionEnv, TRAIN_SHAPES, runner_config
 from insertion.config import REAL2SIM_FIELDS
 from insertion.curriculum import adaptive_environment_counts
+from insertion.model import GSDEDistribution
 from insertion.env import CURRICULUM_TRUNCATION, capture_graph
 
 
@@ -581,6 +582,9 @@ class ContinuousRunner(OnPolicyRunner):
             # 每轮采样恰好是一次成组重置到下一次之间的完整回合
             if config["num_steps_per_env"] != env.max_episode_length or self.alg.normalize_advantage_per_mini_batch:
                 raise ValueError("group advantages need one full episode per rollout and global normalization")
+            distribution = getattr(self.alg._raw_actor, "distribution", None)
+            if isinstance(distribution, GSDEDistribution) and distribution.resample_steps != 1:
+                raise ValueError("group advantages with gSDE need per-step sampling; set resample_steps=1")
             self.alg.group_size = env.reset_group_size
         self.stop_requested = False
         self.last_saved = None
@@ -672,11 +676,11 @@ class ContinuousRunner(OnPolicyRunner):
         return memory
 
 
-def worker(output: Path, device: str, attempt: int) -> None:
+def worker(output: Path, device: str, attempt: int, iterations: int | None = None) -> None:
     metadata = json.loads((output / "config.json").read_text())
     if metadata.get("collection_backend", "serial") == "distributed":
         from insertion.distributed import run_distributed
-        run_distributed(output, device, attempt)
+        run_distributed(output, device, attempt, iterations=iterations)
         return
     validate_training_layout(metadata, device)
     cfg = InsertionCfg.from_checkpoint(metadata["environment"])
@@ -694,6 +698,9 @@ def worker(output: Path, device: str, attempt: int) -> None:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     try:
+        if iterations is not None:
+            runner.learn(iterations)
+            return
         while True:
             runner.learn(1000)
             runner.current_learning_iteration += 1
@@ -776,6 +783,7 @@ def restore_environment_progress(env: InsertionEnv, cfg: InsertionCfg, saved: di
         else:
             group.reset(torch.arange(group.n, device=group.device))
     env.group_step = 0
+    env.group_first_outcome = None
     if cfg.search_map:
         env.reset_search_map(torch.ones(env.num_envs, dtype=torch.bool, device=env.device))
 
@@ -1111,7 +1119,7 @@ def main() -> None:
         parser.error("monitor intervals must be finite and positive")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.worker:
-        worker(args.output, args.device, args.attempt)
+        worker(args.output, args.device, args.attempt, args.iterations)
     elif args.resize_envs:
         resize_training(args.output, args.envs_per_shape)
     elif args.iterations is not None and not args.resume:

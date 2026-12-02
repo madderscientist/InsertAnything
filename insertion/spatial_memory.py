@@ -155,10 +155,15 @@ class SpatialMemory(nn.Module):
         grid = self.grid[index].permute(1, 2, 0)
         return self.height(grid).squeeze(-1) * HEIGHT_UNIT_M, grid[..., -1] > 0.5
 
-    def height_loss(self, target_m):
+    def height_loss(self, target_m, mask=None, divisor=None):
         # 图外没有监督。零有效格也返回可微的零损失。
         valid = self.patch_valid
         error = self.patch_prediction - target_m / HEIGHT_UNIT_M
         cost = torch.nn.functional.smooth_l1_loss(error, torch.zeros_like(error), reduction="none", beta=0.1)
+        if mask is not None:
+            count = valid.sum(-1).clamp_min(1)
+            loss = torch.where(mask, (cost * valid).sum(-1) / count, 0.).sum() / divisor
+            mae = torch.where(mask, (error.detach().abs() * valid).sum(-1) / count, 0.).sum() / divisor
+            return loss, mae * (1000 * HEIGHT_UNIT_M)
         count = valid.sum().clamp_min(1)
         return (cost * valid).sum() / count, (error.detach().abs() * valid).sum() * (1000 * HEIGHT_UNIT_M) / count

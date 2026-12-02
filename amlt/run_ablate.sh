@@ -43,7 +43,7 @@ run_one() {
     CUDA_VISIBLE_DEVICES=$gpus WARP_CACHE_PATH=/scratch/warp-cache-$spec \
         python -m search_prior.train_search "$@" --output "$local_dir" > "$local_dir.out" 2>&1 || status=$?
     kill "$sync_pid" "$stop_pid" 2> /dev/null || true
-    sync_back "$local_dir" "$remote"
+    sync_back "$local_dir" "$remote" || return 1
     cp "$local_dir.out" "$remote/train.out"
     echo "$spec exit $status"
     return "$status"

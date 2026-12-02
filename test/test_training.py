@@ -175,6 +175,65 @@ class PolicyAndViewerTests(unittest.TestCase):
 
 
 class RuntimeAndDistributedTests(unittest.TestCase):
+    def test_independent_gsde_likelihood_matches_sampling_and_feature_gradient(self):
+        from insertion.model import GSDEDistribution
+
+        dist = GSDEDistribution(1, resample_steps=1)
+        dist.init_mlp_weights(torch.nn.Sequential(torch.nn.Linear(2, 1)))
+        with torch.no_grad():
+            dist.log_std.copy_(torch.tensor([[0.1], [0.4]]).log())
+        mean = torch.zeros(3, 1)
+        features = torch.tensor([[1., 1.], [1., 1.], [0., 0.]], requires_grad=True)
+        dist.update_features(mean, features)
+        action = torch.full_like(mean, 0.3)
+        features_gradient, scales_gradient = torch.autograd.grad(dist.log_prob(action).sum(), (features, dist.log_std))
+        self.assertTrue(torch.isfinite(scales_gradient).all())
+        self.assertTrue(torch.isfinite(features_gradient).all())
+        self.assertEqual(features_gradient[-1].abs().sum(), 0.)
+        with torch.no_grad():
+            shift = torch.zeros_like(features)
+            shift[0, 0] = 0.001
+            dist.update_features(mean, features + shift)
+            upper = dist.log_prob(action)[0]
+            dist.update_features(mean, features - shift)
+            lower = dist.log_prob(action)[0]
+            torch.testing.assert_close(features_gradient[0, 0], (upper - lower) / 0.002, atol=1e-4, rtol=0.)
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(7)
+                first, second = dist.sample(), dist.sample()
+                torch.manual_seed(7)
+                expected = torch.distributions.Normal(mean, dist.std)
+                torch.testing.assert_close(first, expected.sample(), rtol=0., atol=0.)
+                torch.testing.assert_close(second, expected.sample(), rtol=0., atol=0.)
+                self.assertNotEqual(first[-1].item(), second[-1].item())
+
+    def test_grouped_step_reduction_has_one_rollout_scale_and_zero_suffix_gradient(self):
+        from insertion.ppo import step_mean
+
+        first = torch.ones(3, requires_grad=True)
+        second = torch.tensor([-2., 999., 999.], requires_grad=True)
+        divisor = torch.tensor(2.)  # 4 active steps over 2 minibatches
+        first_loss = step_mean(first, torch.tensor([True, True, True]), divisor)
+        second_loss = step_mean(second, torch.tensor([True, False, False]), divisor)
+        loss = (first_loss + second_loss) / 2
+        torch.testing.assert_close(loss, torch.tensor(0.25))
+        loss.backward()
+        torch.testing.assert_close(first.grad, torch.full((3,), 0.25))
+        torch.testing.assert_close(second.grad, torch.tensor([0.25, 0., 0.]))
+
+    def test_group_advantage_with_one_complete_group(self):
+        from insertion.ppo import SmoothPPO
+
+        policy = SimpleNamespace(
+            group_size=2, is_multi_gpu=False, episode_return=torch.tensor([0.75, 0., 0.75, 0.]),
+            episode_complete=torch.tensor([True, True, False, True]),
+            step_open=torch.tensor([[True, True, True, True], [True, False, False, False]]),
+            storage=SimpleNamespace(advantages=torch.zeros(2, 4, 1)),
+        )
+        SmoothPPO.compute_returns(policy, None)
+        torch.testing.assert_close(policy.storage.advantages.squeeze(-1), torch.tensor([[1., -1., 0., 0.],
+                                                                                        [1., 0., 0., 0.]]))
+        self.assertEqual(policy.group_stats["group_step_fraction"], 3 / 8)
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_start_and_resume_give_new_episodes_the_full_timeout(self):
         torch.set_num_threads(1)

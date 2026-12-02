@@ -325,9 +325,9 @@ class InsertionCfg:
             raise ValueError("success hold and curriculum horizon must be positive")
         if self.sparse_reward and (not self.terminate_on_overload or not 0 <= self.sparse_time_weight < 1):
             raise ValueError("sparse reward requires overload termination and a time weight in [0, 1)")
-        if type(self.reset_group_size) is not int or self.reset_group_size < 0 or (
+        if type(self.reset_group_size) is not int or self.reset_group_size < 0 or self.reset_group_size == 1 or (
                 self.reset_group_size and (not self.enable_timeout or self.adaptive_sampling)):
-            raise ValueError("grouped resets require a nonnegative size, episode timeouts and fixed shape counts")
+            raise ValueError("grouped resets require size >= 2, episode timeouts and fixed shape counts")
         noise = (self.initial_xy, self.initial_tilt, self.initial_yaw, self.position_bias,
                  self.tip_calibration_error, self.grasp_position_error, self.sensor_rotation_error,
                  self.rotation_bias,

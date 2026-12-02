@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 
 from insertion import InsertionCfg
+from insertion.model import GSDE_DISTRIBUTION
 from train import atomic_json, contract, validate_ppo_batch_layout
 
 
@@ -39,6 +40,9 @@ def main() -> None:
     runner = metadata["runner"]
     if args.group_size:
         runner["num_steps_per_env"] = math.ceil(cfg.episode_seconds / 0.02)
+        distribution = runner["actor"].get("distribution_cfg") or {}
+        if distribution.get("class_name") == GSDE_DISTRIBUTION:
+            distribution["resample_steps"] = 1
     runner["algorithm"].update(reference_coef=args.reference_coef, num_mini_batches=args.mini_batches)
     metadata.update(environment=asdict(cfg), runner=runner, contract=contract(cfg, runner))
     devices = len(metadata.get("simulation_devices", ["cuda:0"]))

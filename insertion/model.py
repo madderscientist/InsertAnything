@@ -25,7 +25,8 @@ CHRONO_MAX_STEPS = 500.
 class GSDEDistribution(GaussianDistribution):
     """广义状态相关探索 gSDE：噪声 = 单位化末层特征 × 每环境定期重抽的探索矩阵
 
-    给定状态时动作服从 N(μ, σ̂²)，σ̂_j² = Σ_i z_i² σ_ij²；PPO 的似然、熵与 KL 均按此对角高斯计算
+    每步重采样时直接从 N(μ, σ̂²) 采样，σ̂_j² = Σ_i z_i² σ_ij²，并保留对特征的方差梯度。
+    多步复用探索矩阵供已有 PPO 运行使用；此时对角高斯只描述边际探索尺度。
     """
 
     def __init__(self, output_dim: int, init_std: float = 0.4,
@@ -49,13 +50,21 @@ class GSDEDistribution(GaussianDistribution):
         self.log_std = nn.Parameter(torch.full((mlp[-1].in_features, self.output_dim), math.log(self.init_std)))
 
     def update_features(self, mean: torch.Tensor, features: torch.Tensor) -> None:
-        z = features.detach()
+        independent = self.resample_steps == 1
+        z = features if independent else features.detach()
         z = z / torch.linalg.vector_norm(z, dim=-1, keepdim=True).clamp_min(1e-6)
+        variance = z.square() @ (2 * self.log_std).exp()
+        if independent:
+            low, high = self.std_range
+            self._distribution = Normal(mean, variance.clamp(low**2, high**2).sqrt())
+            return
         self.features = z
-        self.raw_std = (z.square() @ (2 * self.log_std).exp()).sqrt()
+        self.raw_std = variance.sqrt()
         self._distribution = Normal(mean, self.raw_std.clamp(*self.std_range))
 
     def sample(self) -> torch.Tensor:
+        if self.resample_steps == 1:
+            return self._distribution.sample()
         z, mean = self.features, self._distribution.mean
         if self.epsilon is None or self.epsilon.shape[0] != z.shape[0] or self.steps % self.resample_steps == 0:
             self.epsilon = torch.randn(z.shape[0], *self.log_std.shape, device=z.device)

@@ -100,6 +100,9 @@ class DistributedInsertionEnv(LiveInsertionEnv):
         self.metadata, self.world_size = metadata, world_size
         self.curriculum_distributed = True
 
+    def gather_grouped_curriculum(self, outcomes: torch.Tensor) -> torch.Tensor:
+        return gather_batch(outcomes)
+
     def step(self, actions: torch.Tensor):
         result = super().step(actions)
         self.total_transitions += self.num_envs*(self.world_size-1)
@@ -110,16 +113,17 @@ def global_logging_step(env: InsertionEnv, rewards: torch.Tensor, dones: torch.T
                         extras: dict) -> tuple[torch.Tensor, torch.Tensor, dict]:
     # 终止原因 0 表示进行中；保留其他编码供课程区分自然结束与换几何截断。
     fields = [rewards, extras["terminal"]["reason"].float()]
-    if env.noise_curriculum is not None:
+    collect_curriculum = env.noise_curriculum is not None and not env.reset_group_size
+    if collect_curriculum:
         fields.extend(((extras["terminal"]["reason"] == 1).float(),
                        extras["terminal"]["curriculum_eligible"].float(),
                        extras["terminal"]["curriculum_boundary"].float()))
     outcomes = gather_batch(torch.stack(fields, dim=1))
-    if env.noise_curriculum is not None:
+    if collect_curriculum:
         shape_ids = env.curriculum_shape_ids.repeat(dist.get_world_size())
         env.record_curriculum_outcomes(torch.stack(
             (shape_ids, outcomes[:, 1], outcomes[:, 2], outcomes[:, 3], outcomes[:, 4]), dim=1))
-    keys = [key for key in extras["log"] if not key.startswith("success/")]
+    keys = [key for key in extras["log"] if env.reset_group_size or not key.startswith("success/")]
     counts = []
     offset = 0
     for group in env.groups:

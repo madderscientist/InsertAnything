@@ -131,6 +131,19 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         self.assertEqual(curriculum.level, 1)
         self.assertEqual(len(curriculum.windows["square"]), 0)
 
+    def test_checkpoint_can_flush_curriculum_collected_in_inference_mode(self):
+        curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
+        env = SimpleNamespace(
+            noise_curriculum=curriculum, curriculum_pending=[], groups=[],
+            curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
+        with torch.inference_mode():
+            env.curriculum_pending.append(torch.tensor([[0, 1, 1, 1, 1], [0, 0, 0, 1, 1]]))
+            InsertionEnv.advance_noise_curriculum(env)
+            env.curriculum_pending.append(torch.tensor([[0, 0, 0, 1, 1], [0, 4, 0, 1, 1]]))
+        logs = InsertionEnv.advance_noise_curriculum(env)
+        self.assertEqual(list(curriculum.windows["square"]), [True, False])
+        self.assertEqual(float(logs["curriculum/boundary_success/noise/square"]), 0.5)
+
     def test_adr_cohort_logs_boundary_success_per_dimension(self):
         env = SimpleNamespace(
             noise_curriculum=ADRCurriculum(("square",), 0.002, 0.0001), curriculum_pending=[], groups=[],
@@ -145,6 +158,22 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         self.assertAlmostEqual(float(logs["curriculum/boundary_success/clearance/square"]), 0.5)
         # 成功率窗口含边界回合
         self.assertAlmostEqual(float(logs["curriculum/success/square"]), 0.12)
+
+    def test_grouped_curriculum_uses_each_first_outcome_after_every_reset(self):
+        env = object.__new__(InsertionEnv)
+        env.reset_group_size = 2
+        env.groups = []
+        env.noise_curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
+        env.curriculum_pending = []
+        for _ in range(2):
+            env.reset_groups()
+            fast_success = torch.tensor([[0, 1, 1, 1, 1], [0, 0, 0, 1, 1]], dtype=torch.float32)
+            slow_timeout = torch.tensor([[0, 1, 1, 1, 1], [0, 4, 0, 1, 1]], dtype=torch.float32)
+            self.assertEqual(env.record_grouped_outcomes(fast_success, regroup=False), {})
+            self.assertEqual(env.record_grouped_outcomes(fast_success, regroup=False), {})
+            logs = env.record_grouped_outcomes(slow_timeout, regroup=True)
+            self.assertEqual(float(logs["curriculum/boundary_success/noise/square"]), 0.5)
+        self.assertEqual(list(env.noise_curriculum.windows["square"]), [True, False, True, False])
 
     def test_hard_start_logs_omitted_without_terminations_to_avoid_zero_dilution(self):
         cfg = InsertionCfg(shapes=("triangle",), envs_per_shape=4, shape_randomization=True,
