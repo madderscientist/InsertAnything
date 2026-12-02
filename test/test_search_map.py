@@ -22,7 +22,6 @@ from insertion.search_map import (CELL_M, DENSITY_MAX, DENSITY_MIN, DENSITY_SCAL
 from real2sim import evaluate_real2sim
 from search_prior.train_search import search_runner
 from train import ContinuousRunner, atomic_json, contract, restore_environment_progress
-from viser_view import replay_config
 
 SEARCH = dict(position_bias=0.005, initial_xy=0.005, workspace_xy_radius_m=0.025)
 
@@ -30,7 +29,11 @@ SEARCH = dict(position_bias=0.005, initial_xy=0.005, workspace_xy_radius_m=0.025
 class SearchMapTests(unittest.TestCase):
     def test_zero_noise_map_replay_keeps_a_normalized_prior(self):
         cfg = InsertionCfg(shapes=("triangle",), search_map=True, **SEARCH)
-        replay = replay_config(asdict(cfg), "triangle", zero_noise=True)
+        replay = replace(cfg, training=False, noise_curriculum=False, noise_curriculum_mode="steps",
+                         position_noise=0., rotation_noise=0., force_noise=0., moment_noise=0.,
+                         position_bias=0., tip_calibration_error=0., grasp_position_error=0.,
+                         grasp_z_error=0., sensor_rotation_error=0., rotation_bias=0.,
+                         force_bias=0., moment_bias=0.)
         self.assertEqual(replay.position_bias, 0.)
         self.assertTrue(replay.search_map)
         with self.assertRaisesRegex(ValueError, "position_bias"):

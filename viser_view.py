@@ -1,4 +1,4 @@
-"""实时训练快照与最新策略回放可视化，不包含任何真机控制通信"""
+"""检查点策略的实时交互仿真可视化，不包含任何真机控制通信"""
 
 import argparse
 import base64
@@ -28,146 +28,12 @@ from insertion.search_map import CELL_M, GRID
 from insertion.transforms import quat_rotvec, rotate, rotvec_quat, tip_pose
 
 
-def replay_index(elapsed: float, count: int) -> int:
-    if count < 1:
-        raise ValueError("replay requires at least one frame")
-    return int(max(0., elapsed) / 0.02) % count
-
-
-def replay_config(environment: dict, shape: str, zero_noise: bool = False,
-                  ignore_overload: bool = False, real_profile: bool = False,
-                  training_level: bool = False) -> InsertionCfg:
+def live_config(environment: dict, shape: str) -> InsertionCfg:
+    # 保留训练态采样，由调用方按检查点课程等级设置难度、间隙与噪声
     cfg = InsertionCfg.from_checkpoint(environment)
-    if real_profile:
-        from real2sim.evaluate_real2sim import REAL_PROFILE
-        cfg = replace(cfg, **REAL_PROFILE)
-    # training_level 保留训练态采样，由调用方按检查点课程等级设置难度、间隙与噪声
-    cfg = replace(cfg,
-                  shapes=(shape,), shape_env_counts=(), adaptive_sampling=False,
-                  envs_per_shape=1, training=training_level, spatial_memory=False,
-                  terminate_on_overload=cfg.terminate_on_overload if training_level else not ignore_overload,
-                  hard_state_reset_probability=0. if training_level else cfg.hard_state_reset_probability)
-    if zero_noise:
-        cfg = replace(cfg, noise_curriculum=False, noise_curriculum_mode="steps",
-                      position_noise=0., rotation_noise=0., force_noise=0., moment_noise=0.,
-                      position_bias=0., tip_calibration_error=0., grasp_position_error=0.,
-                      grasp_z_error=0., sensor_rotation_error=0., rotation_bias=0.,
-                      force_bias=0., moment_bias=0.)
-    return cfg
-
-
-class PolicyReplay:
-    """Generate complete episodes separately, then display them at real-time speed."""
-
-    def __init__(self, run_dir: Path, device: str, shape: str, zero_noise: bool = False,
-                 ignore_overload: bool = False, real_profile: bool = False,
-                 training_level: bool = False):
-        self.run_dir, self.device, self.shape = run_dir, device, shape
-        self.zero_noise, self.ignore_overload = zero_noise, ignore_overload
-        self.training_level = training_level
-        self.real_profile = real_profile
-        self.stop = threading.Event()
-        self.lock = threading.Lock()
-        self.episode = None
-        self.error = None
-        self.thread = threading.Thread(target=self._run, name="policy-replay", daemon=True)
-        self.thread.start()
-
-    def select(self, shape: str) -> None:
-        with self.lock:
-            self.shape = shape
-
-    def latest(self):
-        with self.lock:
-            if self.error is not None:
-                raise RuntimeError("Policy replay failed; inspect viewer log") from self.error
-            return self.episode
-
-    def _run(self) -> None:
-        try:
-            from evaluate import load_checkpoint, REASONS
-            from insertion import InsertionEnv
-
-            torch.set_num_threads(1)
-            env = None
-            current_cfg = None
-            while not self.stop.is_set():
-                with self.lock:
-                    shape = self.shape
-                started = time.monotonic()
-                metadata, actor = load_checkpoint(self.run_dir / "checkpoint.pt", self.device)
-                cfg = replay_config(metadata["environment"], shape, self.zero_noise,
-                                    self.ignore_overload, self.real_profile, self.training_level)
-                if env is None or current_cfg != cfg:
-                    env = InsertionEnv(cfg, self.device)
-                    current_cfg = cfg
-                group = env.groups[0]
-                if self.training_level and env.noise_curriculum is not None:
-                    curriculum = env.noise_curriculum
-                    curriculum.load_levels(metadata["noise_curriculum_state"])
-                    group.difficulty = curriculum.difficulty
-                    scale = curriculum.scale_for(group.shape)
-                    group.noise_scale = 0. if scale is None else scale
-                    group.set_clearance(curriculum.clearance_for(group.shape))
-                group.reset(torch.arange(1, device=self.device))
-                if env.search_map is not None:
-                    env.reset_search_map(torch.ones(1, dtype=torch.bool, device=self.device))
-                    actor.search_map = env.search_map
-                obs = env.get_observations()
-                actor.reset()
-                frames = []
-                reason = "timeout"
-                with torch.inference_mode():
-                    for _ in range(env.max_episode_length):
-                        if self.stop.is_set() or shape != self.shape:
-                            break
-                        frame = {
-                            "qpos": group.sim.data.qpos[0].cpu().tolist(),
-                            "grasp_offset": (group.offset[0]-group.nominal_offset[0]).cpu().tolist(),
-                            "goal": group.goal[0].cpu().tolist(),
-                            "wrench": group.wrench[0].cpu().tolist(),
-                            "stiffness": group.k[0].cpu().tolist(),
-                            "damping": group.d[0].cpu().tolist(),
-                            "episode_step": int(group.length[0]),
-                            "clearance": group.clearance,
-                            "difficulty": group.difficulty,
-                        }
-                        if group.surf_slice is not None:
-                            frame["surface_geom_pos"] = group.sim.model.geom_pos[0, group.surf_slice].cpu().tolist()
-                            frame["surface_geom_quat"] = group.sim.model.geom_quat[0, group.surf_slice].cpu().tolist()
-                        frames.append(frame)
-                        obs, _, dones, info = env.step(actor(obs))
-                        actor.reset(dones)
-                        if bool(dones[0]):
-                            reason = REASONS[int(info["terminal"]["reason"][0])]
-                            break
-                if self.stop.is_set():
-                    return
-                if shape != self.shape:
-                    continue
-                episode = {
-                    "shape": shape, "frames": frames,
-                    "policy_steps": metadata["progress"]["policy_steps"],
-                    "generation_seconds": time.monotonic()-started,
-                    "generated_at": time.time(), "reason": reason,
-                    "zero_noise": self.zero_noise,
-                }
-                with self.lock:
-                    self.episode = episode
-                logging.info("Policy replay ready: shape=%s policy_steps=%d zero_noise=%s "
-                             "result=%s frames=%d generation=%.2fs",
-                             shape, episode["policy_steps"], self.zero_noise, reason,
-                             len(frames), episode["generation_seconds"])
-        except Exception as error:
-            logging.exception("Policy replay worker failed; training is unaffected.")
-            with self.lock:
-                self.error = error
-
-    def close(self) -> None:
-        self.stop.set()
-        self.thread.join(timeout=10)
-        if self.thread.is_alive():
-            logging.error("Policy replay did not finish within its shutdown grace period.")
+    return replace(cfg, shapes=(shape,), shape_env_counts=(), adaptive_sampling=False,
+                   envs_per_shape=1, training=True, spatial_memory=False,
+                   hard_state_reset_probability=0.)
 
 
 def geom_mesh(model: MjModel, index: int) -> trimesh.Trimesh:
@@ -1377,7 +1243,7 @@ def run_env_interactive(args: argparse.Namespace) -> None:
     ckpt_iter, metadata, actor = load_policy()
     base = InsertionCfg.from_checkpoint(metadata["environment"])
     curriculum_state = metadata.get("noise_curriculum_state")
-    probe = replay_config(metadata["environment"], base.shapes[0], training_level=True)
+    probe = live_config(metadata["environment"], base.shapes[0])
     env_cache: dict[str, Any] = {"env": None, "key": None, "scene": None}
 
     def build_env(shape: str, terminate: bool):
@@ -1385,7 +1251,7 @@ def run_env_interactive(args: argparse.Namespace) -> None:
         if env_cache["key"] != key:
             if env_cache["scene"] is not None:
                 env_cache["scene"].remove()
-            cfg = replace(replay_config(metadata["environment"], shape, training_level=True),
+            cfg = replace(live_config(metadata["environment"], shape),
                           terminate_on_overload=terminate, enable_timeout=False)
             env = InsertionEnv(cfg, device)
             if env.noise_curriculum is not None and curriculum_state is not None:
@@ -1690,174 +1556,18 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--frames", type=int, default=0, help="0 runs until interrupted")
-    parser.add_argument("--mode", choices=("interactive", "live", "policy"), default="interactive")
-    parser.add_argument("--shape", choices=ALL_SHAPES,
-                        help="initial geometry; unseen shapes require policy replay or interactive mode")
-    parser.add_argument("--device", default="cuda:1", help="independent policy replay device")
-    parser.add_argument("--zero-noise", action="store_true",
-                        help="disable observation noise and fixed measurement/grasp errors in policy replay")
-    parser.add_argument("--ignore-overload", action="store_true",
-                        help="simulation replay only: continue past force/moment limits")
-    parser.add_argument("--real-profile", action="store_true",
-                        help="policy replay with the real2sim evaluation plant and deployment low-pass")
-    parser.add_argument("--training-level", action="store_true",
-                        help="policy replay at the checkpoint curriculum level (training clearance/difficulty/noise)")
+    parser.add_argument("--shape", choices=ALL_SHAPES, help="initial geometry")
+    parser.add_argument("--device", default="cuda:1", help="GPU simulation device for shape-randomized runs")
     args = parser.parse_args()
     if args.frames < 0 or not 1 <= args.port <= 65535:
         parser.error("frames must be nonnegative and port must be valid")
     logging.basicConfig(level=logging.INFO)
-    if args.mode == "interactive":
-        environment = json.loads((args.run_dir / "config.json").read_text())["environment"]
-        cfg = InsertionCfg.from_checkpoint(environment)
-        # CPU 实时植物不含形状随机化与凸台，这类运行改用 GPU 训练环境逐步仿真
-        if cfg.shape_randomization:
-            run_env_interactive(args)
-        else:
-            run_interactive(args)
-        return
-    replay_only = args.zero_noise or args.ignore_overload or args.real_profile or args.training_level
-    if replay_only and args.mode != "policy":
-        parser.error("--zero-noise, --ignore-overload, --real-profile and --training-level require --mode policy")
-    metadata = json.loads((args.run_dir / "config.json").read_text())
-    cfg = InsertionCfg.from_checkpoint(metadata["environment"])
-    if args.shape is not None and args.shape not in cfg.shapes and args.mode != "policy":
-        parser.error("unseen --shape requires --mode policy")
-    server = viser.ViserServer(host=args.host, port=args.port, label="Insertion training")
-    selection = server.gui.add_dropdown("Geometry", options=ALL_SHAPES,
-                                       initial_value=args.shape or cfg.shapes[0])
-    mode = server.gui.add_dropdown("Source", options=("Training snapshots", "Latest policy replay"),
-                                  initial_value=("Latest policy replay" if args.mode == "policy"
-                                                 else "Training snapshots"),
-                                  disabled=replay_only or selection.value not in cfg.shapes)
-
-    @selection.on_update
-    def select_geometry(event) -> None:
-        del event
-        unseen = selection.value not in cfg.shapes
-        if unseen:
-            mode.value = "Latest policy replay"
-        mode.disabled = replay_only or unseen
-
-    frozen = server.gui.add_checkbox("Freeze view (training continues)", initial_value=False)
-    status = server.gui.add_markdown("Waiting for the first training snapshot.")
-    server.gui.add_markdown(
-        "Snapshots show training environment 0. Policy replay uses deterministic actions, "
-        "buffers complete episodes and plays at 1x / 50 Hz, repeating until the next is ready. "
-        "Replay does not train."
-    )
-    if args.zero_noise:
-        server.gui.add_markdown(
-            "**Zero noise:** measurement/grasp errors off; pose, depth and dynamics remain randomized."
-        )
-    if args.ignore_overload:
-        server.gui.add_markdown(
-            "**SIMULATION ONLY: overload termination OFF.** Loads, workspace and timeout checks "
-            "remain active. Results do not imply safe motion."
-        )
-
-    @server.on_client_connect
-    def configure_camera(client: viser.ClientHandle) -> None:
-        client.camera.position = (0.10, 0.12, 0.08)
-        client.camera.look_at = (0., 0., -0.005)
-        client.camera.up_direction = (0., 0., 1.)
-
-    scene = None
-    selected_shape = None
-    selected_clearance = None
-    frames = 0
-    replay = None
-    displayed_episode = None
-    replay_started = 0.
-    last_status_time = 0.
-    last_snapshot_key = None
-    last_replay_key = None
-    previous_tick = time.monotonic()
-    try:
-        while args.frames == 0 or frames < args.frames:
-            started = time.monotonic()
-            elapsed_tick = started-previous_tick
-            previous_tick = started
-            if frozen.value:
-                replay_started += elapsed_tick
-            path = args.run_dir / "scene.json"
-            if path.exists():
-                snapshot = json.loads(path.read_text())
-                shape = selection.value
-                plant = snapshot["plants"].get(shape)
-                episode = None
-                source = "Training snapshots (2 Hz; training simulation runs slower than real time)"
-                if mode.value == "Latest policy replay":
-                    if replay is None:
-                        replay = PolicyReplay(args.run_dir, args.device, shape, args.zero_noise,
-                                              args.ignore_overload, args.real_profile, args.training_level)
-                    replay.select(shape)
-                    episode = replay.latest()
-                    if (frozen.value and displayed_episode is not None
-                            and displayed_episode["shape"] == shape):
-                        episode = displayed_episode
-                    if episode is not None and episode["shape"] == shape:
-                        if episode is not displayed_episode:
-                            displayed_episode = episode
-                            replay_started = time.monotonic()
-                            last_replay_key = None
-                        index = replay_index(time.monotonic()-replay_started, len(episode["frames"]))
-                        plant = episode["frames"][index]
-                        source = (f"Replay {args.device}, 1x / 50 Hz | "
-                                  f"steps {episode['policy_steps']} | {episode['reason']} | "
-                                  f"noise: {'ZERO' if episode['zero_noise'] else 'checkpoint full noise'} | "
-                                  f"generation {episode['generation_seconds']:.1f}s")
-                    else:
-                        episode = None
-                        if replay_only or plant is None:
-                            status.content = "**Buffering policy episode; no training snapshot displayed.**"
-                            frames += 1
-                            time.sleep(max(0., 0.02-(time.monotonic()-started)))
-                            continue
-                        source = "Buffering first policy episode; showing training snapshots meanwhile"
-                plant_clearance = float(plant.get("clearance", cfg.clearance))
-                if (scene is None or shape != selected_shape
-                        or plant_clearance != selected_clearance):
-                    if scene is not None:
-                        scene.remove()
-                    scene = SnapshotScene(server, shape, replace(cfg, clearance=plant_clearance))
-                    selected_shape = shape
-                    selected_clearance = plant_clearance
-                snapshot_key = (shape, snapshot["timestamp"])
-                replay_key = (shape, id(episode), index) if episode is not None else None
-                changed = ((replay_key != last_replay_key) if episode is not None
-                           else (snapshot_key != last_snapshot_key))
-                if not frozen.value and changed:
-                    scene.update(plant)
-                    last_snapshot_key, last_replay_key = snapshot_key, replay_key
-                if time.monotonic()-last_status_time < 0.5:
-                    frames += 1
-                    time.sleep(max(0., 0.02-(time.monotonic()-started)))
-                    continue
-                last_status_time = time.monotonic()
-                heartbeat_path = args.run_dir / "heartbeat.json"
-                heartbeat = json.loads(heartbeat_path.read_text()) if heartbeat_path.exists() else {}
-                age = max(0., time.time()-snapshot["timestamp"])
-                status.content = (
-                    f"**{source}**  \n"
-                    f"Training snapshot: {'STALE' if age > 10 else 'Live'} | age {age:.1f} s  \n"
-                    f"PPO iteration: {heartbeat.get('iteration', 'initial rollout')} | "
-                    f"policy steps: {snapshot['policy_steps']}  \n"
-                    f"Mean completed-episode reward: {heartbeat.get('mean_episode_reward')}  \n"
-                    f"Geometry: **{shape}** | clearance: {plant_clearance*1000:.2f} mm | "
-                    f"episode step: {plant['episode_step']} | "
-                    f"difficulty: {plant['difficulty']:.3f}  \n"
-                    f"Target depth: {-plant['goal'][2]*1000:.2f} mm  \n"
-                    f"K [N/m, Nm/rad]: {np.round(plant['stiffness'], 3).tolist()}  \n"
-                    f"D [Ns/m, Nms/rad]: {np.round(plant['damping'], 3).tolist()}  \n"
-                    f"Fixed grasp offset [mm]: "
-                    f"{np.round(np.asarray(plant['grasp_offset'])*1000, 3).tolist()}"
-                )
-            frames += 1
-            time.sleep(max(0., 0.02-(time.monotonic()-started)))
-    finally:
-        if replay is not None:
-            replay.close()
-        server.stop()
+    environment = json.loads((args.run_dir / "config.json").read_text())["environment"]
+    # CPU 实时植物不含形状随机化与凸台，这类运行改用 GPU 训练环境逐步仿真
+    if InsertionCfg.from_checkpoint(environment).shape_randomization:
+        run_env_interactive(args)
+    else:
+        run_interactive(args)
 
 
 if __name__ == "__main__":

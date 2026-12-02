@@ -27,7 +27,7 @@ from train import (ContinuousRunner, GroupedLogger, LiveInsertionEnv, TrainingSt
                    environment_config, health_state, load_recovery_checkpoint, main,
                    prepare_runner_config, resize_training, restore_environment_progress, resume_training,
                    validate_training_layout)
-from viser_view import SnapshotScene, replay_config, replay_index, vector_arrow, visible_wrench_vector
+from viser_view import SnapshotScene, live_config, vector_arrow, visible_wrench_vector
 
 
 class FakeScene:
@@ -145,7 +145,7 @@ class PolicyAndViewerTests(unittest.TestCase):
             policy.reset()
             policy.step(p, q, goal, q, wrench)
 
-    def test_viser_scene_and_replay_helpers(self):
+    def test_viser_scene_helpers(self):
         server = SimpleNamespace(scene=FakeScene(), atomic=nullcontext)
         cfg = InsertionCfg(force_bias=0.5, moment_bias=0.01,
                            shape_env_counts=(15, 17, 16, 16, 16))
@@ -164,26 +164,14 @@ class PolicyAndViewerTests(unittest.TestCase):
             np.testing.assert_allclose(scene.wrench_vectors[1].points[0, 1],
                                        [0., 0., 0.06])
             scene.remove()
-        zero = replay_config(asdict(cfg), "square", True)
-        self.assertEqual(zero.force_noise, 0.)
-        self.assertEqual(zero.force_bias, 0.)
-        self.assertEqual(zero.moment_bias, 0.)
-        self.assertEqual(zero.environment_counts, (1,))
-        circle = replay_config(asdict(cfg), "circle")
-        self.assertEqual(circle.shapes, ("circle",))
-        self.assertEqual(circle.environment_counts, (1,))
-        self.assertFalse(circle.training)
-        self.assertEqual(circle.position_bias, cfg.position_bias)
-        self.assertEqual(circle.position_noise, cfg.position_noise)
-        self.assertTrue(circle.terminate_on_overload)
-        diagnostic = replay_config(asdict(cfg), "circle", ignore_overload=True)
-        self.assertFalse(diagnostic.terminate_on_overload)
-        self.assertFalse(diagnostic.training)
-        self.assertEqual(diagnostic.max_force, cfg.max_force)
-        self.assertEqual(diagnostic.max_moment, cfg.max_moment)
+        live = live_config(asdict(cfg), "circle")
+        self.assertEqual(live.shapes, ("circle",))
+        self.assertEqual(live.environment_counts, (1,))
+        self.assertTrue(live.training)
+        self.assertEqual(live.terminate_on_overload, cfg.terminate_on_overload)
+        self.assertEqual(live.position_noise, cfg.position_noise)
         with self.assertRaisesRegex(ValueError, "terminate_on_overload"):
             replace(cfg, terminate_on_overload="invalid")  # type: ignore[arg-type]
-        self.assertEqual(replay_index(1., 400), 50)
 
 
 class RuntimeAndDistributedTests(unittest.TestCase):
@@ -301,7 +289,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
                 runner.output, runner.metadata = Path(directory), {"environment": asdict(cfg)}
                 runner.current_learning_iteration, runner.stop_requested, runner.last_saved = 1, False, None
                 runner.logger = SimpleNamespace(rewbuffer=[])
-                with patch.object(runner, "release_update_cache", return_value={}), patch("train.publish_scene"):
+                with patch.object(runner, "release_update_cache", return_value={}):
                     runner.save(str(runner.output / "checkpoint.pt"))
                 progress = json.loads((runner.output / "heartbeat.json").read_text())
                 self.assertEqual(tuple(progress[k] for k in ("clearance", "difficulty", "noise_scale")), expected)

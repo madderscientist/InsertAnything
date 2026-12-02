@@ -65,23 +65,11 @@ rm -f runs/continuous_dual/STOP
 micromamba run -n mj python train.py \
   --resume --output runs/continuous_dual
 
-# Viser 网页实时查看训练快照（CPU 正向运动学，不占用 GPU 采样）
-# 红/蓝箭头为滤波力/力矩（非安全峰值，不含额外白噪声和 bias）；
-# 5 N / 0.1 N·m 各对应 30 mm，箭头偏移不代表作用点。
+# Viser 实时交互仿真最新检查点（逐步运行，可暂停、单步、改课程与动力学参数）
+# 形状随机化的运行用 --device 指定 GPU 训练环境，其余用 CPU 实时植物；
+# 红/蓝箭头为滤波力/力矩，5 N / 0.1 N·m 各对应 30 mm，箭头偏移不代表作用点。
 micromamba run -n mj python viser_view.py \
-  --run-dir runs/continuous_dual --host 127.0.0.1 --port 8080
-
-# Viser 独立缓冲回放最新策略（按 1x 仿真时间 50 Hz 播放）
-micromamba run -n mj python viser_view.py \
-  --run-dir runs/continuous_dual --mode policy --device cuda:1 \
-  --host 127.0.0.1 --port 8080
-
-# Geometry 常驻包含圆形；未训练形状自动切换回放，不改变训练任务。
-# 圆柱与网格接触仍受仿真器单接触点限制。
-micromamba run -n mj python viser_view.py \
-  --run-dir runs/continuous_dual --mode policy --shape circle --device cuda:0
-
-# --ignore-overload 仅关闭仿真回放的过载终止，保留载荷/越界/超时检查，非安全评估。
+  --run-dir runs/continuous_dual --device cuda:1 --host 127.0.0.1 --port 8080
 
 # 冻结策略多条件泛化评估（输出 trials.csv 与 summary.json；继承检查点的 terminate_on_overload，峰值载荷见报告）
 micromamba run -n mj python evaluate.py runs/continuous_dual/checkpoint.pt \
@@ -343,8 +331,4 @@ nohup setsid micromamba run -n mj python -m real2sim.monitor --run runs/real2sim
 micromamba run -n mj python -m real2sim.evaluate_real2sim \
   baseline=runs/releases/stage2-outer-xy-best-961/checkpoint.pt \
   new=runs/real2sim/stage10/best_real_checkpoint.pt --output runs/real2sim/eval_real
-
-# 实机档策略回放
-micromamba run -n mj python viser_view.py --run-dir runs/real2sim/stage10 \
-  --mode policy --real-profile --ignore-overload --device cuda:0
 ```

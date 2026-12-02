@@ -29,11 +29,10 @@ from train import (ContinuousRunner, LiveInsertionEnv, TrainingStopped,
 class RoughLiveInsertionEnv(LiveInsertionEnv):
     """在标准训练环境基础上实时监控多贴片接触缓冲水位与长回合脱困统计"""
 
-    def __init__(self, cfg: InsertionCfg, device: str, output: Path, metadata: dict,
-                 publish: bool = True):
+    def __init__(self, cfg: InsertionCfg, device: str, output: Path, metadata: dict):
         import warp as wp
 
-        super().__init__(cfg, device, output, metadata, publish=publish)
+        super().__init__(cfg, device, output, metadata)
         self.insertion_cfg = cfg
         self.nacon_views = {
             g.shape: wp.to_torch(g.sim.wp_data.nacon) for g in self.groups}

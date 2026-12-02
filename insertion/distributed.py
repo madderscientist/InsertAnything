@@ -96,7 +96,7 @@ class DistributedInsertionEnv(LiveInsertionEnv):
                             seed=cfg.seed+rank*1000003)
         device = f"cuda:{rank}"
         super().__init__(local_cfg, device, output,
-                         {**metadata, "simulation_devices": [device]}, publish=rank == 0)
+                         {**metadata, "simulation_devices": [device]})
         self.metadata, self.world_size = metadata, world_size
         self.curriculum_distributed = True
 

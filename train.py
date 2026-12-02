@@ -474,41 +474,12 @@ class TrainingStopped(Exception):
     pass
 
 
-def publish_scene(env: InsertionEnv, output: Path, metadata: dict, progress: dict) -> None:
-    plants = {}
-    for group in env.groups:
-        if group.shape in plants:
-            continue
-        plant_entry = {
-            "qpos": group.sim.data.qpos[0].cpu().tolist(),
-            "grasp_offset": (group.offset[0]-group.nominal_offset[0]).cpu().tolist(),
-            "goal": group.goal[0].cpu().tolist(),
-            "wrench": group.wrench[0].cpu().tolist(),
-            "stiffness": group.k[0].cpu().tolist(),
-            "damping": group.d[0].cpu().tolist(),
-            "episode_step": int(group.length[0]),
-            "clearance": group.clearance,
-            "difficulty": group.difficulty,
-            "noise_scale": group.noise_scale,
-        }
-        if group.surf_slice is not None:
-            plant_entry["surface_geom_pos"] = group.sim.model.geom_pos[0, group.surf_slice].cpu().tolist()
-            plant_entry["surface_geom_quat"] = group.sim.model.geom_quat[0, group.surf_slice].cpu().tolist()
-        plants[group.shape] = plant_entry
-    atomic_json(output / "scene.json", {
-        **progress, "environment": metadata["environment"], "plants": plants,
-    })
-
-
 class LiveInsertionEnv(InsertionEnv):
-    def __init__(self, cfg: InsertionCfg, device: str, output: Path, metadata: dict,
-                 publish: bool = True):
+    def __init__(self, cfg: InsertionCfg, device: str, output: Path, metadata: dict):
         simulation_devices = metadata.get("simulation_devices")
         super().__init__(cfg, device, None if simulation_devices is None
                          else tuple(simulation_devices))
         self.output, self.metadata = output, metadata
-        self.publish = publish
-        self.last_scene_time = 0.
         self.termination_started = time.time()
         self.termination_counts = {
             shape: torch.zeros(7, dtype=torch.int64, device=self.device)
@@ -523,12 +494,6 @@ class LiveInsertionEnv(InsertionEnv):
     def step(self, actions: torch.Tensor):
         result = super().step(actions)
         self.update_termination_stats(result[2], result[3]["terminal"])
-        now = time.monotonic()
-        if self.publish and now-self.last_scene_time >= 0.5:
-            publish_scene(self, self.output, self.metadata, {
-                "timestamp": time.time(), "policy_steps": self.policy_steps,
-            })
-            self.last_scene_time = now
         return result
 
     def update_termination_stats(self, dones: torch.Tensor, terminal: dict) -> None:
@@ -686,7 +651,6 @@ class ContinuousRunner(OnPolicyRunner):
                 **self.env.termination_report(),
                 "iteration": self.current_learning_iteration,
             })
-        publish_scene(self.env, self.output, self.metadata, progress)
         self.last_saved = progress_key
         if self.stop_requested:
             raise TrainingStopped()
