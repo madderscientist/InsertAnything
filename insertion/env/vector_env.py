@@ -214,6 +214,8 @@ class InsertionEnv(VecEnv):
             if g.cfg.training:
                 g.difficulty = (self.noise_curriculum.difficulty if self.noise_curriculum is not None
                                 else min(1., self.policy_steps / g.cfg.curriculum_steps))
+                if g.cfg.pose_curriculum_steps is not None:
+                    g.pose_difficulty_t.fill_(min(1., self.policy_steps / g.cfg.pose_curriculum_steps))
         rewards = torch.cat([r[0].to(self.device) for r in results])
         dones = torch.cat([r[1].to(self.device) for r in results])
         terminal = {key: torch.cat([r[2][key].to(self.device) for r in results]) for key in results[0][2]}

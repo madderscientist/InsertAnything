@@ -23,7 +23,7 @@ MAIN_EARLY_PLANT = {
     "impedance_rate_hz": None, "impedance_delay_ms": (0, 0), "target_delay_ms": (0, 0),
     "stiction_force": 0.0, "stiction_moment": 0.0, "stiction_force_z": None, "stiction_moment_xy": None,
 }
-# 纯净解耦导纳六弹簧：质心在名义尖端 + 1 kHz 解耦内环 + 200 Hz 隐式导纳外环
+# 纯净解耦导纳六弹簧：质心在名义尖端 + 1 kHz 解耦内环 + 200 Hz 隐式导纳外环，下游质量/力臂对齐真机
 PURE_PIPER_PLANT = {
     **MAIN_EARLY_PLANT,
     "tip_com": True, "six_admittance": True,
@@ -31,6 +31,8 @@ PURE_PIPER_PLANT = {
     "mass_min_kg": 0.7, "mass_max_kg": 1.5,
     "inertia_min_kgm2": 0.003, "inertia_max_kgm2": 0.008,
     "damping_ratio_min": 1.0, "damping_ratio_max": 1.0,
+    "down_mass_min_kg": 0.4, "down_mass_max_kg": 1.0,
+    "sensor_tip_min_m": 0.15, "sensor_tip_max_m": 0.25,
     "gain_rotation_rad": 0.0,
     "impedance_rate_hz": None, "impedance_delay_ms": (0, 0), "target_delay_ms": (0, 15),
 }
@@ -98,9 +100,12 @@ class InsertionCfg:
     workspace_z_max_m: float = 0.070
     initial_z_min: float = 0.004
     initial_z_max: float = 0.055
+    initial_z_near_max_m: float | None = None
     initial_plane_margin: float = 0.0
     initial_tilt: float = math.radians(8)
     initial_yaw: float = math.radians(15)
+    initial_tilt_sampling: str = "cube"
+    escape_tilt_deg: float = 35.0
     clearance_curriculum: bool = False
     clearance_levels: tuple[float, ...] = CLEARANCE_CURRICULUM_LEVELS
     noise_curriculum: bool = False
@@ -108,6 +113,7 @@ class InsertionCfg:
     noise_zero_steps: int = 25600
     noise_full_steps: int = 204800
     curriculum_steps: int = 256000
+    pose_curriculum_steps: int | None = None
     hard_state_reset_probability: float = 0.25
 
     # 策略观测、动作限制与传感模型
@@ -140,6 +146,8 @@ class InsertionCfg:
     force_bias: float = 0.5
     moment_bias: float = 0.1
     wrench_bias_distribution: str = "uniform_magnitude"
+    gravity_residual_mass_fraction: float = 0.0
+    gravity_residual_com_m: float = 0.0
 
     # 执行器（actuators/：six_spring 或 piper_x）与物理随机化
     actuator: str = "six_spring"
@@ -199,6 +207,8 @@ class InsertionCfg:
     xy_cost_radius_fraction: float = 0.25
     xy_outer_cost_weight: float = 0.2
     z_outer_cost_weight: float = 0.2
+    orientation_free_air_weight: float = 0.0
+    orientation_far_weight: float = 0.0
     orientation_cost_per_second: float = 1.0
     orientation_cost_reference_deg: float = 5.0
     force_cost_per_second: float = 1.0
@@ -296,7 +306,8 @@ class InsertionCfg:
         if any(not _ok_range(a, b) for a, b in ranges):
             raise ValueError("randomization ranges must be finite, positive and ordered")
         if (self.inertia_min_kgm2 is None) != (self.inertia_max_kgm2 is None) or (
-                self.inertia_min_kgm2 is not None and not _ok_range(self.inertia_min_kgm2, self.inertia_max_kgm2)):
+                self.inertia_min_kgm2 is not None and self.inertia_max_kgm2 is not None
+                and not _ok_range(self.inertia_min_kgm2, self.inertia_max_kgm2)):
             raise ValueError("inertia_min_kgm2 and inertia_max_kgm2 must both be None or a positive ordered pair")
         if self.piper_admittance_inner_stiffness is not None and (
                 len(self.piper_admittance_inner_stiffness) != 4
@@ -356,9 +367,13 @@ class InsertionCfg:
         if (self.workspace_xy_radius_m <= 0 or math.sqrt(2) * self.initial_xy > self.workspace_xy_radius_m
                 or not _ok_range(self.initial_z_min, self.initial_z_max)
                 or self.initial_z_max >= self.workspace_z_max_m * self.scale
-                or not 0 <= self.initial_plane_margin <= self.initial_z_max):
+                or not 0 <= self.initial_plane_margin <= self.initial_z_max
+                or (self.initial_z_near_max_m is not None
+                    and not self.initial_z_min < self.initial_z_near_max_m < self.initial_z_max)
+                or self.initial_tilt_sampling not in ("cube", "disk")
+                or not (math.isfinite(self.escape_tilt_deg) and 10.0 < self.escape_tilt_deg <= 80.0)):
             raise ValueError("invalid workspace or initial pose bounds")
-        footprint = self.scale * (math.sqrt(2) * .01 + .035 * math.sin(math.radians(35)))
+        footprint = self.scale * (math.sqrt(2) * .01 + .035 * math.sin(math.radians(self.escape_tilt_deg)))
         if self.plate_outer_radius_m and self.plate_outer_radius_m < self.workspace_xy_radius_m + footprint + .001 * self.scale:
             raise ValueError("plate must cover workspace plus tilted peg footprint and 1 mm margin")
         if (not _ok_range(self.rough_min_amplitude_m, self.rough_max_amplitude_m, positive=False)
@@ -370,12 +385,18 @@ class InsertionCfg:
             raise ValueError("invalid rough_surface parameters")
         if (self.wrench_reference_force_min_n is None) != (self.wrench_reference_force_max_n is None):
             raise ValueError("wrench_reference_force_min_n and wrench_reference_force_max_n must be set together")
-        if self.wrench_reference_force_min_n is not None:
+        if self.wrench_reference_force_min_n is not None and self.wrench_reference_force_max_n is not None:
             lo, hi = self.wrench_reference_force_min_n, self.wrench_reference_force_max_n
             if not _ok_range(lo, hi) or hi > self.max_force or self.wall_friction_force > hi:
                 raise ValueError("wrench reference force bounds must satisfy 0 < min <= max <= max_force and wall_friction_force <= max")
         if (not 0 <= self.gain_rotation_rad <= 0.5 or not 0 <= self.hard_state_reset_probability <= 1
                 or self.success_hold_steps < 1 or self.curriculum_steps < 1
+                or (self.pose_curriculum_steps is not None
+                    and (type(self.pose_curriculum_steps) is not int or self.pose_curriculum_steps < 1))
+                or not (math.isfinite(self.gravity_residual_mass_fraction) and 0 <= self.gravity_residual_mass_fraction <= 0.5)
+                or not (math.isfinite(self.gravity_residual_com_m) and 0 <= self.gravity_residual_com_m <= 0.05)
+                or not (math.isfinite(self.orientation_free_air_weight) and 0 <= self.orientation_free_air_weight <= 1)
+                or not (math.isfinite(self.orientation_far_weight) and self.orientation_far_weight >= 0)
                 or not (isinstance(self.noise_zero_steps, int) and isinstance(self.noise_full_steps, int)
                         and 0 <= self.noise_zero_steps < self.noise_full_steps)
                 or self.xy_cost_radius_fraction > 1 or not 0 <= self.xy_outer_cost_weight <= 1
@@ -389,7 +410,7 @@ class InsertionCfg:
     def hold_cost_bound(self) -> float:
         return self.physics_dt * self.decimation * (
             self.time_cost_per_second + self.position_cost_per_second * self.position_cost_cap
-            + 2 * self.orientation_cost_per_second + self.stagnation_cost_per_second
+            + (2.0 + self.orientation_far_weight) * self.orientation_cost_per_second + self.stagnation_cost_per_second
         ) / (1 - PPO_DISCOUNT) + self.timeout_penalty
 
     @property
@@ -397,7 +418,8 @@ class InsertionCfg:
         load_cap_sq = self.load_cost_cap ** 2
         return self.physics_dt * self.decimation * (
             self.time_cost_per_second + self.position_cost_per_second * self.position_cost_cap
-            + 2 * self.orientation_cost_per_second + self.force_cost_per_second * load_cap_sq
+            + (2.0 + self.orientation_far_weight) * self.orientation_cost_per_second
+            + self.force_cost_per_second * load_cap_sq
             + self.moment_cost_per_second * load_cap_sq + self.load_rate_cost_per_second * 2 * load_cap_sq
             + self.stagnation_cost_per_second
             + self.action_cost_per_second * self.action_cost_cap * math.sqrt(6)
@@ -462,6 +484,10 @@ class InsertionCfg:
             "wrench_hysteresis_fraction": 0.0, "force_deadzone": 0.0, "moment_deadzone": 0.0,
             "piper_admittance_inner_stiffness": None,
             "inserted_action_cost_per_second": 0.0, "excess_action_cost_per_second": 0.0,
+            "escape_tilt_deg": 35.0, "initial_tilt_sampling": "cube",
+            "initial_z_near_max_m": None, "pose_curriculum_steps": None,
+            "gravity_residual_mass_fraction": 0.0, "gravity_residual_com_m": 0.0,
+            "orientation_free_air_weight": 0.0, "orientation_far_weight": 0.0,
             "wrench_reference_force_min_n": None, "wrench_reference_force_max_n": None,
             "initial_xy": 0.003, "workspace_xy_radius_m": 0.025 * values.get("scale", 1.0),
             "plate_outer_radius_m": 0.0, "success_opening_required": False, "initial_z_max": 0.02,

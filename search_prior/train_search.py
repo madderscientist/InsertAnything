@@ -23,16 +23,22 @@ from insertion.config import (
     runner_config,
 )
 from insertion.contract import contract
-from insertion.model import GSDE_DISTRIBUTION, SKIP_RNN_MODEL
+from insertion.model import (
+    DEFAULT_ACTION_BOUND,
+    GSDE_DISTRIBUTION,
+    INSERTION_OBS_ENCODING,
+    SKIP_RNN_MODEL,
+)
 from insertion.ppo import DEFAULT_ACTOR_MIN_LR
 from insertion.training import atomic_json, supervise, validate_ppo_batch_layout
 
 SEARCH_SHAPES = ("triangle", "pentagon", "hexagon", "l", "rectangle", "dual")
 # 三路训练共享对象域（本地 baseline 六弹簧、云端空间记忆六弹簧、远程 PiPER-X 共用）：
 # 1) 10 N 孔壁摩擦 + 参考力 F_ref ∈ [max(F_wall, 3), 15] N 归一化与联动奖励；
-# 2) 力传感器 3D 软死区 0.5 N / 0.03 N·m + 2% 滞回（0.6 N / 0.04 N·m）；
+# 2) 力传感器 3D 软死区 0.5 N / 0.03 N·m + 2% 滞回 + 1.5 N / 0.20 N·m 常值零偏 + ±10% 质量 / ±1 cm 质心重力补偿残差；
 # 3) 真机级闭环延迟（反馈 10–22 ms，目标 0–15 ms）与导纳内环刚度随机化（600–1000 N/m, 15–30 N·m/rad）；
-# 4) 0.6 s 稳态保持（30 步）、8 s 回合与 15% 困难状态重置防长时 GRU 漂移。
+# 4) 宽初态覆盖（z 50/50 混合 [1,10]/[10,45] mm，圆盘倾角 ≤30°，偏航 ≤25°，逃逸 45°），独立位姿课程 500 轮爬满；
+# 5) 0.6 s 稳态保持（30 步）、8 s 回合与 15% 困难状态重置。
 SHARED_DELAY_AND_INNER = dict(
     impedance_delay_ms=(10, 22), target_delay_ms=(0, 15),
     piper_admittance_inner_stiffness=(600.0, 1000.0, 15.0, 30.0),
@@ -42,11 +48,17 @@ MAIN_EARLY_DOMAIN = dict(
     wall_friction_force=10.0,
     wrench_reference_force_min_n=3.0, wrench_reference_force_max_n=15.0,
     force_deadzone=0.5, moment_deadzone=0.03, wrench_hysteresis_fraction=0.02,
-    force_bias=0.5, moment_bias=0.05,
+    force_bias=1.5, moment_bias=0.20,
+    gravity_residual_mass_fraction=0.10, gravity_residual_com_m=0.01,
     hard_state_reset_probability=0.15, success_hold_steps=30,
-    initial_z_min=0.001, initial_z_max=0.01, initial_plane_margin=0.001, workspace_z_max_m=0.03,
-    initial_tilt=math.radians(20), initial_yaw=math.radians(20), position_bias=0.002,
-    moment_noise=0.001, grasp_position_error=0.00125, rotation_bias=0.0,
+    initial_z_min=0.001, initial_z_max=0.045, initial_z_near_max_m=0.010,
+    initial_plane_margin=0.001, workspace_z_max_m=0.070,
+    initial_tilt=math.radians(30), initial_yaw=math.radians(25),
+    initial_tilt_sampling="disk", escape_tilt_deg=45.0,
+    pose_curriculum_steps=64000,
+    orientation_free_air_weight=0.15, orientation_far_weight=0.5, z_outer_cost_weight=0.3,
+    position_bias=0.002, moment_noise=0.001, grasp_position_error=0.00125,
+    rotation_bias=math.radians(1.0),
 )
 # 执行器独立项：六弹簧末端静摩擦死区 vs PiPER-X 关节库仑静摩擦（对齐 arm_4 实测残余）
 SIX_SPRING_STICTION = dict(stiction_force=1.8, stiction_moment_xy=0.12, stiction_moment=0.08)
@@ -106,6 +118,12 @@ def search_runner(args: argparse.Namespace) -> dict:
     if getattr(args, "spatial_memory", False):
         runner["actor"]["spatial_memory"] = True
         runner["algorithm"]["height_coef"] = args.height_coef
+    if not getattr(args, "legacy_encoding", False):
+        encoding = [list(g) for g in INSERTION_OBS_ENCODING]
+        if getattr(args, "action_observation", False):
+            encoding.append(["vec", 13, 19, 10.0, 60.0])
+        runner["actor"].update(obs_normalization=False, obs_encoding=encoding,
+                               action_bound=list(DEFAULT_ACTION_BOUND))
     distribution = runner["actor"]["distribution_cfg"]
     runner["actor"]["distribution_cfg"] = {
         "class_name": GSDE_DISTRIBUTION, "init_std": distribution["init_std"],
@@ -114,7 +132,9 @@ def search_runner(args: argparse.Namespace) -> dict:
                                phase_coef=args.phase_coef, phase_learning_rate=args.phase_lr,
                                stiffness_coef=getattr(args, "stiffness_coef", 0.),
                                actor_min_lr=getattr(args, "actor_min_lr", DEFAULT_ACTOR_MIN_LR),
-                               critic_learning_rate=getattr(args, "critic_lr", "actor"))
+                               critic_learning_rate=getattr(args, "critic_lr", "actor"),
+                               target_std=getattr(args, "target_std", None) or None,
+                               std_lr_scale=getattr(args, "std_lr_scale", 1.0))
     return runner
 
 
@@ -147,8 +167,14 @@ def main() -> None:
                         help="lower bound for the actor KL learning-rate schedule")
     parser.add_argument("--critic-lr", type=parse_critic_lr, default="actor", metavar="RATE|actor",
                         help="follow the actor KL schedule (default), or specify a fixed critic learning rate")
+    parser.add_argument("--target-std", type=float, default=0.20,
+                        help="augmented-Lagrangian target geometric-mean action std floor (0 disables)")
+    parser.add_argument("--std-lr-scale", type=float, default=0.2,
+                        help="learning-rate scale for distribution.log_std relative to actor body (default: 0.2)")
     parser.add_argument("--gsde-resample-steps", type=int, default=25,
                         help="gSDE exploration matrix resample period in policy steps")
+    parser.add_argument("--legacy-encoding", action="store_true",
+                        help="use legacy EmpiricalNormalization without radial input/action bounds")
     parser.add_argument("--phase-coef", type=float, default=0.1,
                         help="phase cross-entropy weight on the actor memory (default: 0.1, use 0 to disable)")
     parser.add_argument("--phase-lr", type=float, default=1e-3,

@@ -12,6 +12,7 @@ implicitfast 隐式积分。重力关闭即理想重力补偿（厂商假设）�
 """
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from mujoco import MjModel
@@ -36,8 +37,13 @@ from .model import (
 # 孔壁静摩擦抵消轴向动量时使用的名义尖端轴向质量（与六弹簧臂体轴向质量同量级）
 AXIAL_MASS_KG = 3.0
 
+if TYPE_CHECKING:
+    from simulation.group import SimulationGroup as _HostBase
+else:
+    _HostBase = Actuator
 
-class PiperX(Actuator):
+
+class PiperX(_HostBase):
     per_env_zoh_phase = False
 
     def build_actuator_model(self) -> MjModel:
@@ -108,7 +114,7 @@ class PiperX(Actuator):
         self.joint_force = self.sim.data.qfrc_applied[:]
         self.joint_damping_view = self.sim.model.dof_damping[:]
 
-    def spread(self, n: int, columns: int, bounds: tuple[float, float], log: bool = False,
+    def spread(self, n: int, columns: int, bounds: tuple[float, ...], log: bool = False,
                fixed: bool = False) -> torch.Tensor:
         low, high = (math.log(bounds[0]), math.log(bounds[1])) if log else bounds
         center = (low + high) / 2
@@ -288,7 +294,10 @@ class PiperX(Actuator):
         cfg = self.cfg
         joints, velocity = self.sim.data.qpos[:].double(), self.sim.data.qvel[:].double()
         measured_q, measured_dq = joints, velocity
-        sensed_wrench = self.wrench + self.wrench_bias
+        bias = (self.sensor_bias(self.state()[1])
+                if (cfg.gravity_residual_mass_fraction > 0 or cfg.gravity_residual_com_m > 0)
+                else self.wrench_bias)
+        sensed_wrench = self.wrench + bias
         if cfg.impedance_delay_ms[1]:
             length = self.joint_history.shape[1]
             slot = torch.remainder(self.tick, length)

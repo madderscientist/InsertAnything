@@ -68,7 +68,8 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
         fields = ("geom_friction", "geom_pos", "geom_quat") if cfg.rough_surface else ("geom_friction", "geom_pos")
         if cfg.shape_randomization:
             fields += ("geom_size", "geom_rbound", "geom_aabb")
-        self.create_simulation(*self.geometry.definition.contact_limits(cfg.rough_surface), fields)
+        ncon, nj = self.geometry.definition.contact_limits(cfg.rough_surface)
+        self.create_simulation(ncon, nj, fields)
         self.surface_heights = (SurfaceHeights(self.model, self.body_id, self.device)
                                 if cfg.spatial_memory and cfg.training else None)
         self.peg_geom_ids = (self.model.geom_bodyid == self.body_id).nonzero()[0].tolist()
@@ -171,8 +172,17 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
             # 将名义目标深度同步平移纵向估计偏差 (h + Z)，使竖直到达实际深度 h 时 obs_z 恰好归零
             self.bias[ids, 2] = self.calibration[ids, 2] - grasp[:, 2]
         self.sample_sensing(ids)
-        pos = self.uniform(n, 3, -cfg.initial_xy, cfg.initial_xy) * self.difficulty
-        pos[:, 2] = self.curriculum_uniform(n, 1, cfg.initial_z_min, cfg.initial_z_max, cfg.initial_z_min)[:, 0]
+        p_scale = self.pose_scale()
+        pos = self.uniform(n, 3, -cfg.initial_xy, cfg.initial_xy) * p_scale
+        if cfg.initial_z_near_max_m is not None:
+            near = self.uniform(n, 1, 0., 1.)[:, 0] < 0.5
+            z_near = cfg.initial_z_min + self.uniform(n, 1, 0., cfg.initial_z_near_max_m - cfg.initial_z_min)[:, 0] * p_scale
+            z_far = cfg.initial_z_min + self.uniform(n, 1, cfg.initial_z_near_max_m - cfg.initial_z_min,
+                                                     cfg.initial_z_max - cfg.initial_z_min)[:, 0] * p_scale
+            pos[:, 2] = torch.where(near, z_near, z_far)
+        else:
+            pos[:, 2] = cfg.initial_z_min + (self.uniform(n, 1, cfg.initial_z_min, cfg.initial_z_max)[:, 0]
+                                             - cfg.initial_z_min) * p_scale
         q = self.sample_initial_orientation(n)
         if cfg.initial_plane_margin or cfg.rough_surface:
             plane_margin = (max(cfg.initial_plane_margin, 0.0005 * cfg.scale)
@@ -242,7 +252,7 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
             self.wall_friction.index_fill_(0, ids, 0)
         else:
             self.wall_friction[ids] = self.uniform(n, 1, 0., cfg.wall_friction_force)[:, 0] * self.difficulty
-        if cfg.wrench_reference_force_min_n is None:
+        if cfg.wrench_reference_force_min_n is None or cfg.wrench_reference_force_max_n is None:
             self.reference_force.index_fill_(0, ids, 1.0)
         else:
             low = self.wall_friction[ids].clamp_min(cfg.wrench_reference_force_min_n)
@@ -271,10 +281,23 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
         self.wall_force_z.copy_(wall_f)
         return wall_f
 
+    def pose_scale(self) -> float | torch.Tensor:
+        if self.cfg.pose_curriculum_steps is not None:
+            return self.pose_difficulty_t
+        return self.difficulty
+
     def sample_initial_orientation(self, n: int) -> torch.Tensor:
         cfg = self.cfg
-        rv = self.uniform(n, 3, -cfg.initial_tilt, cfg.initial_tilt) * self.difficulty
-        rv[:, 2] = self.uniform(n, 1, -cfg.initial_yaw, cfg.initial_yaw)[:, 0] * self.difficulty
+        p_scale = self.pose_scale()
+        yaw = self.uniform(n, 1, -cfg.initial_yaw, cfg.initial_yaw)[:, 0] * p_scale
+        if cfg.initial_tilt_sampling == "disk":
+            theta = self.uniform(n, 1, 0., 1.)[:, 0].sqrt() * cfg.initial_tilt * p_scale
+            az = self.uniform(n, 1, -math.pi, math.pi)[:, 0]
+            tilt_q = rotvec_quat(torch.stack((theta * az.cos(), theta * az.sin(), torch.zeros_like(theta)), -1))
+            yaw_q = rotvec_quat(torch.stack((torch.zeros_like(yaw), torch.zeros_like(yaw), yaw), -1))
+            return quat_mul(yaw_q, tilt_q)
+        rv = self.uniform(n, 3, -cfg.initial_tilt, cfg.initial_tilt) * p_scale
+        rv[:, 2] = yaw
         return rotvec_quat(rv)
 
     def minimum_peg_height_offset(self, q: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:
@@ -324,6 +347,7 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
                            - tip_pose(pos, q, self.offset) - self.bias)[:, :2]
         indices, _, _ = local_patch(-actor[:, :2])
         points = cell_centers(indices) - observed_offset[:, None]
+        assert self.surface_heights is not None
         with wp.ScopedDevice(self.device), self.warp_on_current_stream():
             return self.surface_heights.sample(self.sim.wp_model, self.sim.wp_data, points,
                                                -self.rim_height[:, None], self.geometry.depth)
@@ -335,7 +359,7 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
         observed_tip = tip_pose(pos, q, self.nominal_offset + self.calibration)
         noisy_tip = observed_tip + position_noise
         noisy_q = quat_mul(rotvec_quat(rotation_noise), quat_mul(self.rotation_bias_q, q))
-        sensed_wrench = self.wrench + self.wrench_bias + noise
+        sensed_wrench = self.wrench + self.sensor_bias(q) + noise
         if self.cfg.force_deadzone > 0 or self.cfg.moment_deadzone > 0:
             sensed_wrench = wrench_deadzone(sensed_wrench, self.sensor_deadzone)
         if self.cfg.wrench_reference_force_min_n is not None:
@@ -436,8 +460,8 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
             (self.peak_force > cfg.max_force) | (self.peak_moment > cfg.max_moment))
         escaped = ((xy > cfg.workspace_xy_radius_m) | (tip[:, 2] > cfg.workspace_z_max_m * cfg.scale)
                    | (tip[:, 2] < -(self.geometry.depth + (self.rim_height if cfg.shape_randomization else 0.)))
-                   | (tilt > math.radians(35)))
-        self.length += 1
+                   | (tilt > math.radians(cfg.escape_tilt_deg)))
+        self.length.add_(1)
         tip_ema = getattr(self, "tip_ema", None)
         stagnation = (None if tip_ema is None
                       else stagnation_level(cfg, tip, tip_ema, self.length, self.goal[:, 2]))

@@ -1,5 +1,7 @@
 """部署契约：导出策略所需的观测、动作、执行器与安全限制约定"""
 
+import math
+
 from .config import InsertionCfg, runner_config
 from .env import PLANT_FEATURES
 
@@ -38,7 +40,7 @@ def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
     actor_cfg = (runner or runner_config())["actor"]
     hidden_state = [actor_cfg.get("rnn_num_layers", 1), "batch", actor_cfg.get("rnn_hidden_dim", 128)]
     bias_key = "max_magnitude" if cfg.wrench_bias_distribution == "uniform_magnitude" else "half_range"
-    norm_on = cfg.wrench_reference_force_min_n is not None
+    f_min, f_max = cfg.wrench_reference_force_min_n, cfg.wrench_reference_force_max_n
     return {
         "version": 1, "simulation_only": True,
         "action_dimension": 6,
@@ -50,10 +52,10 @@ def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
                                        "frames": [0, 1] if cfg.position_observation_delay else [0]},
         "wrench_normalization": (
             {"enabled": True,
-             "reference_force_bounds_n": [cfg.wrench_reference_force_min_n, cfg.wrench_reference_force_max_n],
+             "reference_force_bounds_n": [f_min, f_max],
              "moment_per_force_m": cfg.max_moment / cfg.max_force,
-             "default_reference_force_n": (cfg.wrench_reference_force_min_n * cfg.wrench_reference_force_max_n) ** 0.5}
-            if norm_on else {"enabled": False}),
+             "default_reference_force_n": (f_min * f_max) ** 0.5}
+            if f_min is not None and f_max is not None else {"enabled": False}),
         "translation_limit_m": cfg.translation_limit,
         "rotation_component_limit_rad": cfg.rotation_limit,
         "filter_seconds": cfg.filter_seconds,
@@ -63,7 +65,9 @@ def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
         "workspace_xy_geometry": "radial_disk",
         "workspace_z_low_m": -cfg.hole_depth_m * cfg.scale,
         "workspace_z_high_m": cfg.workspace_z_max_m * cfg.scale,
-        "max_tilt_rad": 0.6108652381980153,
+        "max_tilt_rad": math.radians(cfg.escape_tilt_deg),
+        "obs_encoding": actor_cfg.get("obs_encoding"),
+        "action_bound": actor_cfg.get("action_bound"),
         "training_shapes": list(cfg.shapes),
         "shape_environment_counts": list(cfg.environment_counts),
         "adaptive_sampling": cfg.adaptive_sampling,
@@ -71,13 +75,16 @@ def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
         "success_hold_steps": cfg.success_hold_steps,
         "training_noise": {
             "curriculum": {"enabled": cfg.noise_curriculum, "mode": cfg.noise_curriculum_mode,
-                           "clearance_levels_m": list(cfg.active_clearance_levels)},
+                           "clearance_levels_m": list(cfg.active_clearance_levels),
+                           "pose_curriculum_steps": cfg.pose_curriculum_steps},
             "position_std_m": cfg.position_noise, "rotation_vector_component_std_rad": cfg.rotation_noise,
             "force_std_n": cfg.force_noise, "moment_std_nm": cfg.moment_noise,
             "wrench_hysteresis_fraction_of_range": cfg.wrench_hysteresis_fraction,
             "force_deadzone_max_n": cfg.force_deadzone, "moment_deadzone_max_nm": cfg.moment_deadzone,
             f"force_bias_{bias_key}_n": cfg.force_bias, f"moment_bias_{bias_key}_nm": cfg.moment_bias,
             "wrench_bias_distribution": cfg.wrench_bias_distribution,
+            "gravity_residual_mass_fraction": cfg.gravity_residual_mass_fraction,
+            "gravity_residual_com_m": cfg.gravity_residual_com_m,
             "grasp_distribution": cfg.grasp_error_distribution,
             "grasp_component_scale_m": cfg.grasp_position_error,
             "tip_calibration_half_range_m": cfg.tip_calibration_error,

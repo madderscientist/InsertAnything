@@ -2,7 +2,7 @@
 
 import copy
 import math
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, cast
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,92 @@ SKIP_RNN_MODEL = "insertion.model:SkipRNNModel"
 GSDE_DISTRIBUTION = "insertion.model:GSDEDistribution"
 # 50 Hz 控制频率下约 10 s
 CHRONO_MAX_STEPS = 500.
+# 物理分组有理径向编码：(kind, start, end, scale, bound)，外部仍接收原始 13 维 obs
+# dp[0:3] 单位 m；q[3:7] 去冗余 qw 转 2·sgn(qw)·q_xyz（≈rad）；F/F_ref[7:10]、M/M_ref[10:13] 无量纲
+INSERTION_OBS_ENCODING: Tuple[Tuple[str, int, int, float, float], ...] = (
+    ("vec", 0, 3, 0.010, 0.080),
+    ("quat", 3, 7, math.radians(5.0), 0.80),
+    ("vec", 7, 10, 0.20, 3.0),
+    ("vec", 10, 13, 0.10, 1.5),
+)
+# 6D 动作均值保方向径向软上限（平移单位 mm，旋转单位 0.5°）：
+# - 平移 60 mm：覆盖最软刚度下（K_o=325, K_i=600 N/m + 1.8 N 静摩擦）顶穿 10 N 孔壁摩擦所需的 ~49 mm，
+#   同时对齐导纳外环 50 mm 滞后硬限幅（ADMITTANCE_MAX_LAG[0]）并留 ~20% 余量；
+# - 旋转 40 单位（20° ≈ 0.35 rad）：精确对齐导纳外环 0.35 rad 滞后硬限幅（ADMITTANCE_MAX_LAG[1]）。
+DEFAULT_ACTION_BOUND: Tuple[float, float] = (60.0, 40.0)
+
+
+def _radial_squash(vec: torch.Tensor, radius: float) -> torch.Tensor:
+    return vec / torch.sqrt(1.0 + (vec * vec).sum(dim=-1, keepdim=True) / (radius * radius))
+
+
+class ObservationEncoder(nn.Module):
+    """按物理向量分组做方向保持的有理径向压缩：ρ(x) = (x/s) / sqrt(1 + ||x||²/R²)
+
+    原点处精确斜率 1/s、无需 ε 防除零、严格保持 3D 方向且无穷远处代数饱和；
+    四元数去冗余 qw 转为 2·sgn(qw)·q_xyz/||q||，对 q ↔ -q 不变且与旋转动作同轴。
+    """
+
+    def __init__(self, spec: List[Tuple[str, int, int, float, float]] | Tuple[Tuple[str, int, int, float, float], ...]) -> None:
+        super().__init__()
+        self.groups: List[Tuple[str, int, int, float, float]] = [
+            (str(k), int(a), int(b), float(s), float(r)) for k, a, b, s, r in spec
+        ]
+        if not self.groups:
+            raise ValueError("obs_encoding must contain at least one group")
+        cursor = 0
+        out_dim = 0
+        for kind, start, end, scale, bound in self.groups:
+            if kind not in ("vec", "quat"):
+                raise ValueError(f"unsupported obs_encoding group kind: {kind}")
+            if start != cursor or end <= start:
+                raise ValueError(f"obs_encoding groups must form contiguous slices from 0, got ({start}, {end})")
+            if kind == "quat" and end - start != 4:
+                raise ValueError("quat obs_encoding group must have width 4")
+            if not (math.isfinite(scale) and scale > 0 and math.isfinite(bound) and bound > 0):
+                raise ValueError("obs_encoding scale and bound must be finite and positive")
+            cursor = end
+            out_dim += 3 if kind == "quat" else end - start
+        self.input_dim = cursor
+        self.output_dim = out_dim
+
+    def encoded_width(self, raw_dims: int) -> int:
+        width = 0
+        for kind, start, end, _, _ in self.groups:
+            if end <= raw_dims:
+                width += 3 if kind == "quat" else end - start
+            elif start < raw_dims:
+                raise ValueError(f"memory_dims={raw_dims} splits obs_encoding group ({start}, {end})")
+        return width
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        parts: List[torch.Tensor] = []
+        for kind, start, end, scale, bound in self.groups:
+            chunk = torch.narrow(x, -1, start, end - start)
+            if kind == "quat":
+                q_norm = torch.sqrt((chunk * chunk).sum(dim=-1, keepdim=True).clamp_min(1e-12))
+                q_unit = chunk / q_norm
+                sign = torch.where(torch.narrow(q_unit, -1, 0, 1) < 0.0, -2.0, 2.0)
+                vec = sign * torch.narrow(q_unit, -1, 1, 3)
+            else:
+                vec = chunk
+            parts.append(_radial_squash(vec, bound) / scale)
+        return torch.cat(parts, dim=-1)
+
+
+class ActionBound(nn.Module):
+    """对 6D 动作均值（平移 3D + 旋转 3D）分别做保方向有理径向有界压缩。"""
+
+    def __init__(self, pos_bound: float, rot_bound: float) -> None:
+        super().__init__()
+        if not (math.isfinite(pos_bound) and pos_bound > 0 and math.isfinite(rot_bound) and rot_bound > 0):
+            raise ValueError("action_bound limits must be finite and positive")
+        self.pos_bound = float(pos_bound)
+        self.rot_bound = float(rot_bound)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cat((_radial_squash(torch.narrow(x, -1, 0, 3), self.pos_bound),
+                          _radial_squash(torch.narrow(x, -1, 3, 3), self.rot_bound)), dim=-1)
 
 
 class GSDEDistribution(GaussianDistribution):
@@ -52,9 +138,11 @@ class GSDEDistribution(GaussianDistribution):
 
     def init_mlp_weights(self, mlp: nn.Module) -> None:
         # 特征单位化后 Σ z_i² = 1，矩阵均匀初始化即得 σ̂ = init_std
-        self.log_std = nn.Parameter(torch.full((mlp[-1].in_features, self.output_dim), math.log(self.init_std)))
+        last = cast(nn.Linear, cast(nn.Sequential, mlp)[-1])
+        self.log_std = nn.Parameter(torch.full((last.in_features, self.output_dim), math.log(self.init_std)))
 
     def update_features(self, mean: torch.Tensor, features: torch.Tensor) -> None:
+        assert self.log_std is not None
         independent = self.resample_steps == 1
         z = features if independent else features.detach()
         z = z / torch.linalg.vector_norm(z, dim=-1, keepdim=True).clamp_min(1e-6)
@@ -64,12 +152,15 @@ class GSDEDistribution(GaussianDistribution):
             self._distribution = Normal(mean, variance.clamp(low**2, high**2).sqrt())
             return
         self.features = z
-        self.raw_std = variance.sqrt()
-        self._distribution = Normal(mean, self.raw_std.clamp(*self.std_range))
+        raw_std = variance.sqrt()
+        self.raw_std = raw_std
+        self._distribution = Normal(mean, raw_std.clamp(*self.std_range))
 
     def sample(self) -> torch.Tensor:
+        assert self._distribution is not None
         if self.resample_steps == 1:
             return self._distribution.sample()
+        assert self.features is not None and self.raw_std is not None and self.log_std is not None
         z, mean = self.features, self._distribution.mean
         if self.epsilon is None or self.epsilon.shape[0] != z.shape[0] or self.steps % self.resample_steps == 0:
             self.epsilon = torch.randn(z.shape[0], *self.log_std.shape, device=z.device)
@@ -98,7 +189,8 @@ class MinGRU(nn.Module):
         self.layers = nn.ModuleList(nn.Linear(input_size if k == 0 else hidden_size, 2 * hidden_size)
                                     for k in range(num_layers))
         with torch.no_grad():
-            for layer in self.layers:
+            for module in self.layers:
+                layer = cast(nn.Linear, module)
                 nn.init.xavier_uniform_(layer.weight[:hidden_size])
                 nn.init.xavier_uniform_(layer.weight[hidden_size:])
                 layer.bias.zero_()
@@ -114,7 +206,7 @@ class MinGRU(nn.Module):
             gate = y[..., :self.hidden_size]
             retain = torch.sigmoid(-gate)
             write = torch.sigmoid(gate) * torch.tanh(y[..., self.hidden_size:])
-            if x.is_cuda and x.shape[0] > 1 and not torch.jit.is_scripting():
+            if x.is_cuda and x.shape[0] > 1 and not torch.jit.is_scripting():  # type: ignore[attr-defined]
                 x = self.scan(retain, write, h0[k])
             else:
                 h = h0[k]
@@ -130,24 +222,43 @@ class MinGRU(nn.Module):
     def scan(self, retain: torch.Tensor, write: torch.Tensor, h0: torch.Tensor) -> torch.Tensor:
         # 逐步 Python 循环的上百次小核启动使每轮学习慢一倍；融合核与 rollout 逐步递推逐位一致
         from insertion.linear_scan import LinearScan
-        return LinearScan.apply(retain, write, h0)
+        return cast(torch.Tensor, LinearScan.apply(retain, write, h0))
 
 
 class SkipRNNModel(RNNModel):
     def __init__(self, *args, spatial_memory: bool = False,
-                 memory_dims: int | None = None, **kwargs) -> None:
+                 memory_dims: int | None = None,
+                 obs_encoding: list | tuple | None = None,
+                 action_bound: list | tuple | None = None, **kwargs) -> None:
         # 兼容旧检查点中序列化的 search_map=False
         if kwargs.pop("search_map", False):
             raise ValueError("search_map has been removed")
+        if obs_encoding is not None and kwargs.get("obs_normalization", False):
+            raise ValueError("obs_encoding replaces obs_normalization; set obs_normalization=False")
+        encoder = ObservationEncoder(obs_encoding) if obs_encoding is not None else None
+        self._enc_dim = encoder.output_dim if encoder is not None else 0
         self.map_dim = SPATIAL_FEATURES if spatial_memory else 0
         super().__init__(*args, **kwargs)
+        if encoder is not None and encoder.input_dim != self.obs_dim:
+            raise ValueError(f"obs_encoding width {encoder.input_dim} != obs_dim {self.obs_dim}")
+        self.obs_encoder: ObservationEncoder | None = encoder
+        if action_bound is not None:
+            if not isinstance(self.distribution, GSDEDistribution):
+                raise ValueError("action_bound requires GSDEDistribution")
+            if len(action_bound) != 2:
+                raise ValueError("action_bound must be a (pos_bound, rot_bound) pair")
+            self.action_bound: ActionBound | None = ActionBound(float(action_bound[0]), float(action_bound[1]))
+        else:
+            self.action_bound = None
         # 记忆只接收观测前 memory_dims 维（如跟随的预瞄只走跳连），其余维度仍进 MLP
         self.memory_dims = self.obs_dim if memory_dims is None else memory_dims
         if not 0 < self.memory_dims <= self.obs_dim:
             raise ValueError(f"memory_dims must be in [1, {self.obs_dim}], got {memory_dims}")
+        self.encoded_memory_dims = (
+            self.obs_encoder.encoded_width(self.memory_dims) if self.obs_encoder is not None else self.memory_dims)
         # 只借用 rsl_rl RNN 封装的隐状态管理；GRU 的门依赖隐状态，训练中递归权重增长后策略对参数极度敏感
         rnn = self.rnn.rnn
-        self.rnn.rnn = MinGRU(self.memory_dims, rnn.hidden_size, rnn.num_layers, CHRONO_MAX_STEPS)
+        cast(Any, self.rnn).rnn = MinGRU(self.encoded_memory_dims, rnn.hidden_size, rnn.num_layers, CHRONO_MAX_STEPS)
         self.spatial = SpatialMemory(self.latent_dim) if spatial_memory else None
 
     def forward(self, obs, masks: torch.Tensor | None = None, hidden_state=None,
@@ -159,6 +270,8 @@ class SkipRNNModel(RNNModel):
         for layer in body:
             features = layer(features)
         mean = head(features)
+        if self.action_bound is not None:
+            mean = self.action_bound(mean)
         if not stochastic_output:
             return mean
         self.distribution.update_features(mean, features)
@@ -174,7 +287,9 @@ class SkipRNNModel(RNNModel):
 
     def get_latent(self, obs, masks=None, hidden_state=None, *, predict_height=True) -> torch.Tensor:
         current = MLPModel.get_latent(self, obs)
-        memory = self.rnn(current[..., :self.memory_dims], masks, hidden_state)
+        if self.obs_encoder is not None:
+            current = self.obs_encoder(current)
+        memory = self.rnn(current[..., :self.encoded_memory_dims], masks, hidden_state)
         if masks is None:
             memory = memory.squeeze(0)
         else:
@@ -190,7 +305,7 @@ class SkipRNNModel(RNNModel):
         return torch.cat((memory, current), -1)
 
     def _get_latent_dim(self) -> int:
-        return self.latent_dim + self.obs_dim + self.map_dim
+        return self.latent_dim + (self._enc_dim if self._enc_dim else self.obs_dim) + self.map_dim
 
     def as_jit(self) -> nn.Module:
         return _JitSpatialSkipRNN(self) if self.spatial is not None else _JitSkipRNN(self)
@@ -204,20 +319,22 @@ class _ExportSkipRNN(nn.Module):
     def __init__(self, model: SkipRNNModel) -> None:
         super().__init__()
         self.obs_normalizer = copy.deepcopy(model.obs_normalizer)
+        self.obs_encoder = copy.deepcopy(model.obs_encoder) if model.obs_encoder is not None else nn.Identity()
         self.rnn = copy.deepcopy(model.rnn.rnn)
         self.mlp = copy.deepcopy(model.mlp)
         self.deterministic_output = (model.distribution.as_deterministic_output_module()
                                      if model.distribution is not None else nn.Identity())
+        self.action_bound = copy.deepcopy(model.action_bound) if model.action_bound is not None else nn.Identity()
         self.input_size = model.obs_dim
-        self.memory_dims = model.memory_dims
+        self.memory_dims = model.encoded_memory_dims
         self.hidden_size = self.rnn.hidden_size
         self.num_layers = self.rnn.num_layers
 
     def step(self, obs: torch.Tensor, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x = self.obs_normalizer(obs)
+        x = self.obs_encoder(self.obs_normalizer(obs))
         memory, hidden = self.rnn(x[..., :self.memory_dims].unsqueeze(0), hidden)
         latent = torch.cat((memory.squeeze(0), x), -1)
-        return self.deterministic_output(self.mlp(latent)), hidden
+        return self.action_bound(self.deterministic_output(self.mlp(latent))), hidden
 
 
 class _ExportSpatialSkipRNN(_ExportSkipRNN):
@@ -231,15 +348,17 @@ class _ExportSpatialSkipRNN(_ExportSkipRNN):
 
     def step_spatial(self, obs: torch.Tensor, hidden: torch.Tensor,
                      grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x = self.obs_normalizer(obs)
+        x = self.obs_encoder(self.obs_normalizer(obs))
         memory, hidden = self.rnn(x[..., :self.memory_dims].unsqueeze(0), hidden)
         memory = memory.squeeze(0)
         spatial, grid = self.spatial(memory, -obs[..., :2], grid)
         latent = torch.cat((memory, x, spatial), -1)
-        return self.deterministic_output(self.mlp(latent)), hidden, grid
+        return self.action_bound(self.deterministic_output(self.mlp(latent))), hidden, grid
 
 
 class _JitSkipRNN(_ExportSkipRNN):
+    hidden_state: torch.Tensor
+
     def __init__(self, model: SkipRNNModel) -> None:
         super().__init__(model)
         self.register_buffer("hidden_state", torch.zeros(self.num_layers, 1, self.hidden_size))
@@ -255,6 +374,9 @@ class _JitSkipRNN(_ExportSkipRNN):
 
 
 class _JitSpatialSkipRNN(_ExportSpatialSkipRNN):
+    hidden_state: torch.Tensor
+    grid_state: torch.Tensor
+
     def __init__(self, model: SkipRNNModel) -> None:
         super().__init__(model)
         self.register_buffer("hidden_state", torch.zeros(self.num_layers, 1, self.hidden_size))

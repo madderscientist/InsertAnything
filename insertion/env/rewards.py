@@ -95,8 +95,8 @@ def position_distance(cfg: InsertionCfg, xy: torch.Tensor, z_disp: torch.Tensor,
         # 远场有界径向斜率，消除近场 tanh 饱和后的零梯度
         eps, r_max = 0.05*radius, cfg.workspace_xy_radius_m
         x2 = xy.clamp(0.0, r_max).square()
-        length = (math.hypot(r_max, eps) if isinstance(eps, float)
-                  else torch.sqrt(r_max*r_max + eps.square()))
+        length = (torch.sqrt(r_max*r_max + eps.square()) if isinstance(eps, torch.Tensor)
+                  else math.hypot(r_max, eps))
         norm = r_max*r_max / (length + eps)
         outer_xy = half_cap * x2 / ((torch.sqrt(x2 + eps*eps) + eps) * norm)
         xy_distance = (1.0 - w)*xy_distance + w*outer_xy
@@ -112,11 +112,16 @@ def position_distance(cfg: InsertionCfg, xy: torch.Tensor, z_disp: torch.Tensor,
 
 def orientation_cost(cfg: InsertionCfg, z_disp: torch.Tensor, target_depth: torch.Tensor,
                      tilt: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
-    """O = p·h(倾角) + h(偏航)，p 为最低点入孔前 4 mm 的线性进度。"""
+    """O = [w0 + (1-w0)p]·h(倾角) + w_far·(倾角/逃逸角)² + h(偏航)，p 为最低点入孔前 4 mm 进度。"""
     reference = math.radians(cfg.orientation_cost_reference_deg)
     tilt_error, yaw_error = (tilt/reference).square(), (yaw/reference).square()
-    tilt_weight = ((target_depth-z_disp)/0.004).clamp(0, 1)
-    return tilt_weight*tilt_error/(1+tilt_error) + yaw_error/(1+yaw_error)
+    progress = ((target_depth - z_disp) / 0.004).clamp(0, 1)
+    tilt_weight = cfg.orientation_free_air_weight + (1.0 - cfg.orientation_free_air_weight) * progress
+    cost = tilt_weight * tilt_error / (1 + tilt_error) + yaw_error / (1 + yaw_error)
+    if cfg.orientation_far_weight > 0:
+        far = (tilt / math.radians(cfg.escape_tilt_deg)).clamp_max(1.0).square()
+        cost = cost + cfg.orientation_far_weight * far
+    return cost
 
 
 def load_costs(cfg: InsertionCfg, wrench: torch.Tensor, tip_center_z: torch.Tensor | None,

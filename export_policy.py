@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import shutil
 import time
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -14,11 +15,21 @@ from tensordict import TensorDict
 
 from insertion.policy import load_checkpoint
 from insertion.spatial_memory import BLOCK, CELL_M, CHANNELS, GRID, PATCH
-from insertion.transforms import action_target, actor_observation, rotate, rotvec_quat, transform_wrench
+from insertion.transforms import (
+    action_target,
+    actor_observation,
+    canonical_quat,
+    quat_mul,
+    quat_rotvec,
+    rotate,
+    rotvec_quat,
+    transform_wrench,
+)
 
 
 def prune_mean_head(model: torch.nn.Module) -> None:
-    layers = list(model.mlp)
+    mlp = getattr(model, "mlp")
+    layers = list(mlp)
     if (len(layers) < 2 or not isinstance(layers[-2], torch.nn.Linear)
             or not isinstance(layers[-1], torch.nn.Unflatten)
             or tuple(layers[-1].unflattened_size) != (2, 6) or layers[-2].out_features != 12):
@@ -28,8 +39,8 @@ def prune_mean_head(model: torch.nn.Module) -> None:
     with torch.no_grad():
         mean_head.weight.copy_(head.weight[:6])
         mean_head.bias.copy_(head.bias[:6])
-    model.mlp = torch.nn.Sequential(*layers[:-2], mean_head)
-    model.deterministic_output = torch.nn.Identity()
+    setattr(model, "mlp", torch.nn.Sequential(*layers[:-2], mean_head))
+    setattr(model, "deterministic_output", torch.nn.Identity())
 
 
 def _sample_obs(rng: np.random.Generator, norm_enabled: bool, span: float, last: torch.Tensor) -> torch.Tensor:
@@ -41,15 +52,195 @@ def _sample_obs(rng: np.random.Generator, norm_enabled: bool, span: float, last:
     return torch.cat((obs, last), -1)
 
 
+def _run_ood_checks(session, actor, metadata: dict, hidden_shape: list[int],
+                    grid_shape: list[int] | None, check_closed_loop: bool) -> dict:
+    """导出门禁：H1 极值有界/数值一致、H2 q/-q 不变性、H3 自由空间回正、H4 力矩零偏不飞离、R5/R6 灵敏度诊断。"""
+    rng = np.random.default_rng(2026)
+    contract = metadata["contract"]
+    width = contract["actor_dimension"]
+    t_lim = float(contract.get("translation_limit_m", 0.001))
+    r_lim = float(contract.get("rotation_component_limit_rad", 0.5 * math.pi / 180.0))
+    norm_cfg = contract.get("wrench_normalization") or {}
+    norm_on = bool(norm_cfg.get("enabled"))
+    moment_per_force = float(norm_cfg.get(
+        "moment_per_force_m", contract.get("moment_limit_nm", 3.0) / contract.get("force_limit_n", 40.0)))
+    bounds = getattr(actor, "action_bound", None)
+    has_enc = getattr(actor, "obs_encoder", None) is not None
+    extra = width - 13
+
+    def zero_state() -> tuple[np.ndarray, np.ndarray | None]:
+        return (np.zeros(hidden_shape, dtype=np.float32),
+                np.zeros(grid_shape, dtype=np.float32) if grid_shape is not None else None)
+
+    def pad_obs(obs13: torch.Tensor, last: torch.Tensor | None = None) -> np.ndarray:
+        if extra <= 0:
+            return obs13.numpy()
+        tail = torch.zeros(1, extra) if last is None else last
+        return torch.cat((obs13, tail), -1).numpy()
+
+    def ort_step(obs_np: np.ndarray, h: np.ndarray, g: np.ndarray | None):
+        out = session.run(None, {"obs": obs_np, "h_in": h, **({"grid_in": g} if g is not None else {})})
+        return (out[0], out[1], out[2]) if g is not None else (out[0], out[1], None)
+
+    def scale_wrench(wrench_si: torch.Tensor, f_ref: float) -> torch.Tensor:
+        if not norm_on:
+            return wrench_si
+        return torch.cat((wrench_si[:, :3] / f_ref, wrench_si[:, 3:] / (f_ref * moment_per_force)), -1)
+
+    def tilt_deg(q: torch.Tensor) -> float:
+        axis = rotate(q, torch.tensor([[0., 0., 1.]]))
+        return math.degrees(math.atan2(float(torch.linalg.vector_norm(axis[:, :2])), float(axis[0, 2])))
+
+    def clamp_step(vec: torch.Tensor, limit: float) -> torch.Tensor:
+        norm = float(torch.linalg.vector_norm(vec))
+        return vec * (limit / norm) if norm > limit else vec
+
+    # H1: 2000 步极值随机输入（含非单位/负 qw 四元数），校验有限性、径向动作界、隐状态界及 ORT==PyTorch
+    h, g = zero_state()
+    actor.reset()
+    max_ap = max_ar = max_h = max_ort_err = 0.0
+    scales = np.array([0.01, 0.01, 0.01, 1., 1., 1., 1., 0.2, 0.2, 0.2, 0.1, 0.1, 0.1], dtype=np.float32)
+    for step in range(2000):
+        if step % 50 == 0:
+            h, g = zero_state()
+            actor.reset()
+        mag = np.exp(rng.uniform(math.log(1e-3), math.log(1e3), size=(1, 13))).astype(np.float32)
+        raw = rng.normal(size=(1, 13)).astype(np.float32) * scales * mag
+        q_raw = rng.normal(size=(1, 4)).astype(np.float32)
+        q_raw = q_raw / max(float(np.linalg.norm(q_raw)), 1e-6) * float(rng.uniform(0.5, 2.0))
+        raw[:, 3:7] = -q_raw if rng.random() < 0.5 else q_raw
+        obs_np = np.concatenate((raw, np.zeros((1, extra), dtype=np.float32)), axis=-1) if extra > 0 else raw
+        act, h, g = ort_step(obs_np, h, g)
+        if not (np.isfinite(act).all() and np.isfinite(h).all() and (g is None or np.isfinite(g).all())):
+            raise RuntimeError("H1 failed: non-finite ONNX output under OOD input")
+        max_ap = max(max_ap, float(np.linalg.norm(act[0, :3])))
+        max_ar = max(max_ar, float(np.linalg.norm(act[0, 3:6])))
+        max_h = max(max_h, float(np.max(np.abs(h))))
+        if step < 200:
+            ref = actor(TensorDict({"actor": torch.from_numpy(obs_np)}, [1])).numpy()
+            max_ort_err = max(max_ort_err, float(np.max(np.abs(act - ref))))
+            np.testing.assert_allclose(act, ref, rtol=1e-3, atol=1e-3)
+    if bounds is not None and (max_ap > bounds.pos_bound * (1.0 + 1e-5) or max_ar > bounds.rot_bound * (1.0 + 1e-5)):
+        raise RuntimeError(f"H1 failed: action norm ({max_ap:.3f}, {max_ar:.3f}) exceeded bounds "
+                           f"({bounds.pos_bound}, {bounds.rot_bound})")
+    if max_h > 1.0 + 1e-4:
+        raise RuntimeError(f"H1 failed: hidden state |h|={max_h:.4f} exceeded 1")
+
+    # H2: q 与 -q 符号不变性（100 组非 180° 姿态）
+    max_q_sign_err = 0.0
+    for _ in range(100):
+        pos = torch.from_numpy(rng.uniform(-0.04, 0.04, (1, 3)).astype(np.float32))
+        q = rotvec_quat(torch.from_numpy(rng.uniform(-0.6, 0.6, (1, 3)).astype(np.float32)))
+        w = torch.from_numpy(rng.normal(0.0, 0.5, (1, 6)).astype(np.float32))
+        a_p, _, _ = ort_step(pad_obs(torch.cat((pos, q, w), -1)), *zero_state())
+        a_n, _, _ = ort_step(pad_obs(torch.cat((pos, -q, w), -1)), *zero_state())
+        max_q_sign_err = max(max_q_sign_err, float(np.max(np.abs(a_p - a_n))))
+    if has_enc and max_q_sign_err > 1e-5:
+        raise RuntimeError(f"H2 failed: quaternion sign invariance error {max_q_sign_err:.2e} > 1e-5")
+
+    # H3: 自由空间运动学回正（含真机 bug-1 位姿）
+    goal, goal_q, zero_w = torch.tensor([[0., 0., -0.015]]), torch.tensor([[1., 0., 0., 0.]]), torch.zeros(1, 6)
+
+    def rollout_kinematic(p0: torch.Tensor, q0: torch.Tensor, wrench_si: torch.Tensor,
+                          f_ref: float, steps: int) -> tuple[np.ndarray, float, float, float, int]:
+        p, q = p0.clone(), q0.clone()
+        hh, gg = zero_state()
+        last_a, w_obs = torch.zeros(1, extra), scale_wrench(wrench_si, f_ref)
+        first_act: np.ndarray | None = None
+        max_tilt, max_z, up_steps = tilt_deg(q), float(p[0, 2]), 0
+        for s in range(steps):
+            act, hh, gg = ort_step(pad_obs(actor_observation(p, q, goal, goal_q, w_obs), last_a), hh, gg)
+            if s == 0:
+                first_act = act[0].copy()
+            up_steps += int(act[0, 2] > 2.0)
+            last_a = torch.from_numpy(act[:, :extra])
+            p = p + clamp_step(torch.from_numpy(act[:, :3]) * t_lim, 0.010)
+            p[:, 2] = p[:, 2].clamp_min(0.0)
+            q = canonical_quat(quat_mul(rotvec_quat(clamp_step(torch.from_numpy(act[:, 3:6]) * r_lim, math.radians(2.3))), q))
+            max_tilt = max(max_tilt, tilt_deg(q))
+            max_z = max(max_z, float(p[0, 2]))
+        assert first_act is not None
+        return first_act, tilt_deg(q), max_tilt, max_z, up_steps
+
+    h3_sign_ok, h3_max_overshoot, h3_max_final_tilt = True, 0.0, 0.0
+    for theta_deg in (10.0, 20.0, 30.0, 40.0):
+        t_rad = math.radians(theta_deg)
+        for az_i in range(4):
+            az = az_i * math.pi / 2.0
+            q_tilt = rotvec_quat(torch.tensor([[t_rad * math.cos(az), t_rad * math.sin(az), 0.]]))
+            for psi_deg in (0.0, 25.0, -25.0):
+                q0 = canonical_quat(quat_mul(rotvec_quat(torch.tensor([[0., 0., math.radians(psi_deg)]])), q_tilt))
+                for z0 in (0.005, 0.040):
+                    p0 = torch.tensor([[0.010, 0.0, z0]])
+                    err_rv = quat_rotvec(actor_observation(p0, q0, goal, goal_q, zero_w)[:, 3:7])[0].numpy()
+                    a0, fin_t, max_t, _, _ = rollout_kinematic(p0, q0, zero_w, 5.0, 100)
+                    if theta_deg >= 15.0 and float(np.dot(a0[3:6], err_rv)) <= 0.0:
+                        h3_sign_ok = False
+                    h3_max_overshoot = max(h3_max_overshoot, max_t - theta_deg)
+                    h3_max_final_tilt = max(h3_max_final_tilt, fin_t)
+    bug1_p = torch.tensor([[0.0171, -0.0057, 0.0384]])
+    bug1_q = rotvec_quat(torch.tensor([[math.radians(10.1), math.radians(-18.3), math.radians(-27.7)]]))
+    bug1_a0, bug1_fin_tilt, _, _, _ = rollout_kinematic(bug1_p, bug1_q, zero_w, 5.0, 100)
+
+    # H4: 力矩/力零偏 60 步不飞离
+    def axis_wrench(index: int, value: float) -> torch.Tensor:
+        w = torch.zeros(1, 6)
+        w[0, index] = value
+        return w
+
+    nom_p, nom_q = torch.tensor([[0.005, -0.004, 0.008]]), torch.tensor([[1., 0., 0., 0.]])
+    h4_max_rise, h4_max_up_steps, h4_max_tilt = 0.0, 0, 0.0
+    f_refs = (3.0, 5.0, 15.0) if norm_on else (1.0,)
+    bias_cases = ([axis_wrench(3 + ax, v) for ax in range(3) for v in (-0.20, -0.10, 0.10, 0.20)]
+                  + [axis_wrench(ax, v) for ax in range(3) for v in (-1.5, 1.5)])
+    for f_ref in f_refs:
+        for w_bias in bias_cases:
+            _, _, max_t, max_z, up_n = rollout_kinematic(nom_p, nom_q, w_bias, f_ref, 60)
+            h4_max_rise = max(h4_max_rise, max_z - float(nom_p[0, 2]))
+            h4_max_up_steps = max(h4_max_up_steps, up_n)
+            h4_max_tilt = max(h4_max_tilt, max_t)
+
+    # R5/R6: 单步力/力矩灵敏度诊断
+    def single_step_action(wrench_si: torch.Tensor) -> np.ndarray:
+        obs = pad_obs(actor_observation(nom_p, nom_q, goal, goal_q, scale_wrench(wrench_si, 5.0)))
+        return ort_step(obs, *zero_state())[0][0]
+
+    a_m0, a_m01, a_m02 = (single_step_action(axis_wrench(3, v)) for v in (0.0, 0.10, 0.20))
+    r6 = {f"Fz_{k}x": float(single_step_action(axis_wrench(2, k * 5.0))[2]) for k in (1, 2, 4)}
+    ood = {
+        "h1_max_action_pos": max_ap, "h1_max_action_rot": max_ar,
+        "h1_max_hidden": max_h, "h1_max_ort_error": max_ort_err,
+        "h2_max_quat_sign_error": max_q_sign_err,
+        "h3_first_step_alignment_ok": h3_sign_ok,
+        "h3_max_tilt_overshoot_deg": h3_max_overshoot,
+        "h3_max_final_tilt_deg": h3_max_final_tilt,
+        "h3_bug1_step1_dr_deg": [round(float(x) * math.degrees(r_lim), 2) for x in bug1_a0[3:6]],
+        "h3_bug1_final_tilt_deg": bug1_fin_tilt,
+        "h4_max_z_rise_m": h4_max_rise,
+        "h4_max_up_steps": h4_max_up_steps,
+        "h4_max_tilt_deg": h4_max_tilt,
+        "r5_daz_dMx_0_01_mm_per_nm": float((a_m01[2] - a_m0[2]) / 0.10),
+        "r5_daz_dMx_01_02_mm_per_nm": float((a_m02[2] - a_m01[2]) / 0.10),
+        "r6_az_at_Fz_kFref": r6,
+    }
+    if check_closed_loop:
+        if not h3_sign_ok or h3_max_overshoot > 5.0 or h3_max_final_tilt > 10.0:
+            raise RuntimeError(f"H3 OOD alignment failed: {ood}")
+        if h4_max_rise > 0.005 or h4_max_up_steps > 6 or h4_max_tilt > 15.0:
+            raise RuntimeError(f"H4 wrench-bias non-flyaway failed: {ood}")
+    return ood
+
+
 @torch.inference_mode()
-def export_onnx(checkpoint: Path, output: Path, samples: int = 500, prune_std: bool = False) -> dict:
+def export_onnx(checkpoint: Path, output: Path, samples: int = 500, prune_std: bool = False,
+                check_ood: bool = False) -> dict:
     import onnx
     import onnxruntime as ort
 
     if samples < 100:
         raise ValueError("at least 100 samples required for sequence and latency validation")
     metadata, actor = load_checkpoint(checkpoint, "cpu")
-    model = actor.as_onnx().eval()
+    model = cast(Any, actor.as_onnx()).eval()
     if prune_std:
         prune_mean_head(model)
     output.mkdir(parents=True, exist_ok=False)
@@ -66,10 +257,11 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500, prune_std: b
 
     rng = np.random.default_rng(17)
     hidden_shape = [actor.rnn.rnn.num_layers, 1, actor.rnn.rnn.hidden_size]
-    hidden = np.zeros(hidden_shape, dtype=np.float32)
-    has_spatial = getattr(actor, "spatial", None) is not None
+    hidden: np.ndarray = np.zeros(hidden_shape, dtype=np.float32)
+    spatial = getattr(actor, "spatial", None)
+    has_spatial = spatial is not None
     grid_shape = [1, GRID, GRID, CHANNELS] if has_spatial else None
-    grid = np.zeros(grid_shape, dtype=np.float32) if has_spatial else None
+    grid: np.ndarray | None = np.zeros(grid_shape, dtype=np.float32) if grid_shape is not None else None
     width = metadata["contract"]["actor_dimension"]
     norm_enabled = bool((metadata["contract"].get("wrench_normalization") or {}).get("enabled"))
     last = torch.zeros(1, width - 13)
@@ -86,18 +278,20 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500, prune_std: b
         obs = _sample_obs(rng, norm_enabled, 0.03 if has_spatial and index % 11 == 0 else 0.01, last)
         expected = actor(TensorDict({"actor": obs}, [1])).numpy()
         last = torch.from_numpy(expected[:, :width - 13])
-        expected_hidden = actor.get_hidden_state().numpy()
+        hidden_state = actor.get_hidden_state()
+        assert isinstance(hidden_state, torch.Tensor)
+        expected_hidden = hidden_state.numpy()
         feeds = {"obs": obs.numpy(), "h_in": hidden, **({"grid_in": grid} if grid is not None else {})}
         start = time.perf_counter_ns()
-        outputs = session.run(None, feeds)
+        outputs = cast(list[np.ndarray], session.run(None, feeds))
         elapsed.append((time.perf_counter_ns() - start) / 1e6)
         if has_spatial:
-            actions, hidden, grid = outputs
-            expected_grid = actor.spatial.grid.permute(0, 2, 3, 1).numpy()
+            actions, hidden, grid = outputs[0], outputs[1], outputs[2]
+            expected_grid = spatial.grid.permute(0, 2, 3, 1).numpy()
             np.testing.assert_allclose(grid, expected_grid, rtol=1e-4, atol=1e-5)
             max_err[2] = max(max_err[2], float(np.max(np.abs(grid - expected_grid))))
         else:
-            actions, hidden = outputs
+            actions, hidden = outputs[0], outputs[1]
         np.testing.assert_allclose(actions, expected, rtol=1e-4, atol=1e-5)
         np.testing.assert_allclose(hidden, expected_hidden, rtol=1e-4, atol=1e-5)
         max_err[0] = max(max_err[0], float(np.max(np.abs(actions - expected))))
@@ -106,15 +300,22 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500, prune_std: b
         test_act.append(expected.copy())
         test_states.append(expected_hidden.copy())
 
+    ood_report = _run_ood_checks(session, actor, metadata, hidden_shape, grid_shape, check_ood)
     source = torch.load(checkpoint, map_location="cpu", weights_only=True)
     onnx_inputs = {"obs": [1, width], "h_in": hidden_shape, **({"grid_in": grid_shape} if grid_shape else {})}
     onnx_outputs = {"actions": [1, 6], "h_out": hidden_shape, **({"grid_out": grid_shape} if grid_shape else {})}
+    has_enc = getattr(actor, "obs_encoder", None) is not None
+    has_bound = getattr(actor, "action_bound", None) is not None
     exported_contract = {
         **metadata["contract"],
         "hidden_state": [actor.rnn.rnn.num_layers, "batch", actor.rnn.rnn.hidden_size],
         "onnx": {
             "inputs": onnx_inputs, "outputs": onnx_outputs, "dtype": "float32", "batch_size": 1,
-            "deterministic": True, "normalization_in_model": True, "action_clipping_in_model": False,
+            "deterministic": True,
+            "normalization_in_model": not has_enc,
+            "observation_encoding_in_model": has_enc,
+            "action_bound_in_model": has_bound,
+            "action_clipping_in_model": False,
             "preprocessing_in_model": False, "safety_checks_in_model": False, "std_head_pruned": prune_std,
             **({"height_head_pruned": True} if has_spatial else {}),
         },
@@ -133,6 +334,7 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500, prune_std: b
         "p50_ms": float(np.median(elapsed)), "p99_ms": float(np.percentile(elapsed, 99)),
         "includes_robot_io": False, "device": "cpu",
         "onnx_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "ood": ood_report,
     }
     (output / "contract.json").write_text(json.dumps(exported_contract, indent=2) + "\n")
     (output / "validation.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -247,11 +449,12 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=500)
     parser.add_argument("--onnx", action="store_true", help="export deterministic batch-one ONNX with explicit state")
     parser.add_argument("--prune-std", action="store_true", help="physically remove unused log_std head weights from ONNX")
+    parser.add_argument("--no-ood-gate", action="store_true", help="report H3/H4 OOD closed-loop checks without failing export")
     args = parser.parse_args()
     torch.set_num_threads(1)
     if args.prune_std and not args.onnx:
         parser.error("--prune-std requires --onnx")
-    report = (export_onnx(args.checkpoint, args.output, args.samples, args.prune_std)
+    report = (export_onnx(args.checkpoint, args.output, args.samples, args.prune_std, check_ood=not args.no_ood_gate)
               if args.onnx else export(args.checkpoint, args.output, args.samples))
     print(json.dumps(report, indent=2))
 

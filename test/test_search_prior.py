@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 import math
 from pathlib import Path
 import tempfile
+from typing import Any
 import unittest
 
 from rsl_rl.storage import RolloutStorage
@@ -16,14 +17,23 @@ from insertion.policy import load_checkpoint
 from export_policy import export, export_onnx
 from insertion.config import InsertionCfg
 from insertion.env import InsertionEnv, warp_stream
-from insertion.model import CHRONO_MAX_STEPS, GSDE_DISTRIBUTION, MinGRU, SkipRNNModel
+from insertion.model import (
+    CHRONO_MAX_STEPS,
+    DEFAULT_ACTION_BOUND,
+    GSDE_DISTRIBUTION,
+    INSERTION_OBS_ENCODING,
+    ActionBound,
+    MinGRU,
+    ObservationEncoder,
+    SkipRNNModel,
+)
 from insertion.ppo import SmoothPPO
 from insertion.transforms import rotate, tip_pose
 from search_prior.train_search import SEARCH_SHAPES, search_runner
 from insertion.contract import contract
 from insertion.training import ContinuousRunner, atomic_json, resume_training
 
-SEARCH = dict(initial_xy=0.005, workspace_xy_radius_m=0.025)
+SEARCH: dict[str, Any] = dict(initial_xy=0.005, workspace_xy_radius_m=0.025)
 
 
 class SearchPriorTests(unittest.TestCase):
@@ -68,10 +78,10 @@ class SearchPriorTests(unittest.TestCase):
     def test_domain_randomization_grows_with_curriculum_difficulty(self):
         cfg = InsertionCfg(shapes=("rectangle",), envs_per_shape=256, shape_randomization=True,
                            rim_probability=1.0, tip_com=True, mass_min_kg=0.5, mass_max_kg=1.5, seed=2)
-        g = InsertionEnv(cfg, "cuda:0").groups[0]
+        g: Any = InsertionEnv(cfg, "cuda:0").groups[0]
         ids = torch.arange(g.n, device=g.device)
         g.difficulty = 0.
-        tip_z = lambda: tip_pose(*g.state()[:2], g.offset)[:, 2]
+        tip_z = lambda: tip_pose(g.state()[0], g.state()[1], g.offset)[:, 2]
         g.reset(ids)
         torch.testing.assert_close(tip_z(), torch.full((g.n,), cfg.initial_z_min, device=g.device))
         torch.testing.assert_close(g.damping_ratio, torch.ones_like(g.damping_ratio))
@@ -228,18 +238,20 @@ class SearchPriorTests(unittest.TestCase):
             output = Path(directory)
             atomic_json(output / "config.json", metadata)
             runner = ContinuousRunner(InsertionEnv(cfg, "cuda:0"), config, output, metadata)
-            for model in (runner.alg.actor, runner.alg.critic):
+            alg_actor: Any = runner.alg.actor
+            alg_critic: Any = runner.alg.critic
+            for model in (alg_actor, alg_critic):
                 self.assertIsInstance(model.rnn.rnn, MinGRU)
             # 初始保留比例 u/(1+u)，u 铺满 [1, T-1]
-            retain = 1 - torch.sigmoid(runner.alg.actor.rnn.rnn.layers[0].bias[:64].detach())
+            retain = 1 - torch.sigmoid(alg_actor.rnn.rnn.layers[0].bias[:64].detach())
             self.assertGreaterEqual(float(retain.min()), 0.5 - 1e-6)
             self.assertLessEqual(float(retain.max()), 1 - 1 / CHRONO_MAX_STEPS + 1e-6)
             tau = 1 / (1 - retain)
             self.assertLess(float(tau.min()), 50.)
             self.assertGreater(float(tau.max()), 400.)
-            before = runner.alg.critic.rnn.rnn.layers[1].weight.detach().clone()
+            before = alg_critic.rnn.rnn.layers[1].weight.detach().clone()
             runner.learn(1)
-            self.assertFalse(torch.equal(before, runner.alg.critic.rnn.rnn.layers[1].weight.detach()))
+            self.assertFalse(torch.equal(before, alg_critic.rnn.rnn.layers[1].weight.detach()))
             saved = torch.load(output / "checkpoint.pt", weights_only=True, map_location="cpu")
             self.assertEqual(saved["critic_state_dict"]["phase_head.weight"].shape, (4, 64))
             labels = runner.env.get_observations()["phase"]
@@ -247,7 +259,8 @@ class SearchPriorTests(unittest.TestCase):
             self.assertTrue(bool(((labels >= 0) & (labels < 4)).all()))
             resumed = ContinuousRunner(InsertionEnv(cfg, "cuda:0"), config, output, metadata)
             resume_training(resumed, cfg, 1)
-            torch.testing.assert_close(resumed.alg.critic.rnn.rnn.layers[1].weight.cpu(),
+            resumed_critic: Any = resumed.alg.critic
+            torch.testing.assert_close(resumed_critic.rnn.rnn.layers[1].weight.cpu(),
                                        saved["critic_state_dict"]["rnn.rnn.layers.1.weight"])
             # 旧检查点 actor/critic 共用一组：按当前分组切分，critic 恢复与 actor 相同的学习率
             optimizer = saved["optimizer_state_dict"]
@@ -277,7 +290,7 @@ class SearchPriorTests(unittest.TestCase):
                 n, steps = 6, 12
                 obs = TensorDict({"actor": torch.randn(n, 13), "critic": torch.randn(n, 15)}, [n], device=device)
                 groups = {"actor": ["actor"], "critic": ["critic"]}
-                model = dict(hidden_dims=(8,), rnn_type="gru", rnn_hidden_dim=8, rnn_num_layers=2)
+                model: dict[str, Any] = dict(hidden_dims=(8,), rnn_type="gru", rnn_hidden_dim=8, rnn_num_layers=2)
                 actor = SkipRNNModel(obs, groups, "actor", 6, **model,
                                      distribution_cfg={"class_name": GSDE_DISTRIBUTION}).to(device)
                 critic = SkipRNNModel(obs, groups, "critic", 1, **model).to(device)
@@ -293,6 +306,7 @@ class SearchPriorTests(unittest.TestCase):
                     batch = next(storage.recurrent_mini_batch_generator(1, 1))
                     actor(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[0],
                           stochastic_output=True)
+                assert batch.old_distribution_params is not None
                 for new, old in zip(actor.output_distribution_params, batch.old_distribution_params, strict=True):
                     torch.testing.assert_close(new, old, atol=1e-6, rtol=1e-5)
 
@@ -316,7 +330,7 @@ class SearchPriorTests(unittest.TestCase):
         torch.manual_seed(8)
         obs = TensorDict({"actor": torch.randn(1, 13), "critic": torch.randn(1, 15)}, [1])
         groups = {"actor": ["actor"], "critic": ["critic"]}
-        model = dict(hidden_dims=(8,), rnn_type="gru", rnn_hidden_dim=8, rnn_num_layers=1)
+        model: dict[str, Any] = dict(hidden_dims=(8,), rnn_type="gru", rnn_hidden_dim=8, rnn_num_layers=1)
         actor = SkipRNNModel(obs, groups, "actor", 6, **model,
                              distribution_cfg={"class_name": GSDE_DISTRIBUTION, "resample_steps": 1})
         critic = SkipRNNModel(obs, groups, "critic", 1, **model)
@@ -334,7 +348,7 @@ class SearchPriorTests(unittest.TestCase):
         torch.manual_seed(7)
         obs = TensorDict({"actor": torch.randn(4, 13), "critic": torch.randn(4, 15)}, [4])
         groups = {"actor": ["actor"], "critic": ["critic"]}
-        model = dict(hidden_dims=(8,), rnn_type="gru", rnn_hidden_dim=8)
+        model: dict[str, Any] = dict(hidden_dims=(8,), rnn_type="gru", rnn_hidden_dim=8)
         for schedule in ("actor", 3e-5):
             with self.subTest(schedule=schedule):
                 actor = SkipRNNModel(obs, groups, "actor", 6, **model, rnn_num_layers=1,
@@ -353,11 +367,151 @@ class SearchPriorTests(unittest.TestCase):
                         alg.act(obs)
                         alg.process_env_step(obs, torch.randn(4), torch.zeros(4, dtype=torch.long), {})
                     alg.compute_returns(obs)
+                    assert storage.distribution_params is not None
                     storage.distribution_params[0].add_(1.0)  # Force KL above the decrease threshold.
                 alg.update()
                 actor_rate, critic_rate = [g["lr"] for g in alg.optimizer.param_groups]
                 self.assertAlmostEqual(actor_rate, 4e-5)
                 self.assertEqual(critic_rate, actor_rate if schedule == "actor" else schedule)
+
+    def test_dual_target_entropy_and_decoupled_std_lr(self):
+        torch.manual_seed(9)
+        obs = TensorDict({"actor": torch.randn(4, 13), "critic": torch.randn(4, 15)}, [4])
+        groups = {"actor": ["actor"], "critic": ["critic"]}
+        model: dict[str, Any] = dict(hidden_dims=(8,), rnn_type="gru", rnn_hidden_dim=8)
+
+        def make(init_std: float, **alg_kw):
+            actor = SkipRNNModel(obs, groups, "actor", 6, **model, rnn_num_layers=1,
+                                 distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": init_std})
+            critic = SkipRNNModel(obs, groups, "critic", 1, **model, rnn_num_layers=2)
+            storage = RolloutStorage("rl", 4, 4, obs, [6])
+            return SmoothPPO(actor, critic, storage, num_learning_epochs=2, num_mini_batches=2,
+                             learning_rate=1e-4, **alg_kw)
+
+        def step_update(alg: SmoothPPO, zero_adv: bool = True) -> dict[str, float]:
+            with torch.inference_mode():
+                for _ in range(4):
+                    alg.act(obs)
+                    alg.process_env_step(obs, torch.zeros(4), torch.zeros(4, dtype=torch.long), {})
+                alg.compute_returns(obs)
+                if zero_adv:
+                    alg.storage.advantages.zero_()
+            return alg.update()
+
+        # 1) 旧未拆分检查点热迁移到 std_lr_scale=0.2 + target_std=0.20，逐张量保留 Adam 动量与主学习率
+        legacy = make(0.12)
+        step_update(legacy, zero_adv=False)
+        saved = legacy.save()
+        saved["optimizer_state_dict"]["param_groups"][0]["lr"] = 5e-5
+        upgraded = make(0.12, target_std=0.20, entropy_dual_lr=5e-3, entropy_dual_rho=0.02, std_lr_scale=0.2)
+        upgraded.load(saved, None, True)
+        self.assertEqual([g["lr"] for g in upgraded.optimizer.param_groups], [5e-5, 1e-5, 5e-5])
+        log_std_param: Any = getattr(upgraded.actor.distribution, "log_std")
+        self.assertEqual(tuple(upgraded.optimizer.state[log_std_param]["exp_avg"].shape), tuple(log_std_param.shape))
+
+        # 2) std 低于 target_std 时，增广拉格朗日对偶 α 抬升并把 std 往上拉
+        std_before = float(log_std_param.detach().exp().mean())
+        losses = step_update(upgraded)
+        self.assertGreater(upgraded.entropy_alpha, 0.0)
+        self.assertGreater(losses["entropy_alpha"], 0.0)
+        self.assertGreater(float(log_std_param.detach().exp().mean()), std_before)
+
+        # 3) save/load 持久化 entropy_alpha 与解耦学习率比例
+        saved_dual = upgraded.save()
+        restored = make(0.12, target_std=0.20, entropy_dual_lr=5e-3, entropy_dual_rho=0.02, std_lr_scale=0.2)
+        restored.load(saved_dual, None, True)
+        self.assertAlmostEqual(restored.entropy_alpha, upgraded.entropy_alpha)
+        self.assertEqual(restored.optimizer.param_groups[1]["lr"], restored.optimizer.param_groups[0]["lr"] * 0.2)
+
+        # 4) std 高于 target_std 时，α 平滑衰减回 0，无额外干扰
+        with torch.no_grad():
+            getattr(restored.actor.distribution, "log_std").fill_(math.log(0.40))
+        for _ in range(3):
+            step_update(restored)
+        self.assertEqual(restored.entropy_alpha, 0.0)
+
+    def test_radial_obs_encoder_action_bound_and_onnx_jit_export(self):
+        import importlib.util
+        from insertion.env.rewards import orientation_cost
+        from insertion.transforms import rotvec_quat
+
+        # 1) ObservationEncoder: 原点精确斜率 1/s、方向保持、q/-q 不变性、极值有界
+        enc = ObservationEncoder(INSERTION_OBS_ENCODING)
+        self.assertEqual((enc.input_dim, enc.output_dim), (13, 12))
+        eps = 1e-4
+        dp_dir = torch.tensor([[0.6, -0.8, 0.0]])
+        q_small = rotvec_quat(torch.tensor([[eps, -2 * eps, 0.5 * eps]]))
+        x_small = torch.cat((dp_dir * eps, q_small, torch.tensor([[eps, 0., 0., 0., eps, 0.]])), -1)
+        y_small = enc(x_small)
+        torch.testing.assert_close(y_small[:, :3], dp_dir * eps / 0.010, atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(y_small[:, 3:6], torch.tensor([[eps, -2 * eps, 0.5 * eps]]) / math.radians(5.0),
+                                   atol=1e-5, rtol=1e-3)
+        torch.testing.assert_close(y_small[:, 6:9], torch.tensor([[eps / 0.20, 0., 0.]]), atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(y_small[:, 9:12], torch.tensor([[0., eps / 0.10, 0.]]), atol=1e-6, rtol=1e-4)
+
+        # 大幅 OOD 下严格保方向且有界，且对 q ↔ -q 不变
+        big_dp = dp_dir * 5.0
+        big_q = rotvec_quat(torch.tensor([[0.3, -0.5, 0.7]]))
+        x_pos = torch.cat((big_dp, big_q * 1.7, torch.tensor([[50., -30., 20., 10., -20., 5.]])), -1)
+        x_neg = torch.cat((big_dp, -big_q * 0.6, torch.tensor([[50., -30., 20., 10., -20., 5.]])), -1)
+        y_pos, y_neg = enc(x_pos), enc(x_neg)
+        torch.testing.assert_close(y_pos, y_neg, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(y_pos[:, :3] / y_pos[:, :3].norm(dim=-1, keepdim=True), dp_dir, atol=1e-6, rtol=1e-6)
+        self.assertLess(float(y_pos[:, :3].norm()), 0.080 / 0.010)
+        self.assertLess(float(y_pos[:, 6:9].norm()), 3.0 / 0.20)
+        self.assertLess(float(y_pos[:, 9:12].norm()), 1.5 / 0.10)
+
+        # 2) ActionBound: 分别压缩平移/旋转 3D 向量，保方向、原点斜率 1、极值有界
+        bound = ActionBound(*DEFAULT_ACTION_BOUND)
+        small_a = torch.tensor([[1e-3, -2e-3, 3e-3, -1e-3, 2e-3, -0.5e-3]])
+        torch.testing.assert_close(bound(small_a), small_a, atol=1e-7, rtol=1e-5)
+        huge_a = torch.tensor([[300., -400., 0., 0., 200., -200.]])
+        out_a = bound(huge_a)
+        self.assertLess(float(out_a[:, :3].norm()), DEFAULT_ACTION_BOUND[0])
+        self.assertLess(float(out_a[:, 3:6].norm()), DEFAULT_ACTION_BOUND[1])
+        torch.testing.assert_close(out_a[:, :3] / out_a[:, :3].norm(dim=-1, keepdim=True),
+                                   torch.tensor([[0.6, -0.8, 0.0]]), atol=1e-6, rtol=1e-6)
+
+        # 3) SkipRNNModel 集成 + TorchScript & ONNX 导出 + H1/H2 门禁
+        torch.manual_seed(11)
+        obs = TensorDict({"actor": torch.randn(4, 13)}, [4])
+        for spatial in (False, True):
+            with self.subTest(spatial=spatial):
+                actor = SkipRNNModel(
+                    obs, {"actor": ["actor"]}, "actor", 6,
+                    hidden_dims=(16, 8), rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=1,
+                    obs_normalization=False,
+                    obs_encoding=[list(g) for g in INSERTION_OBS_ENCODING],
+                    action_bound=list(DEFAULT_ACTION_BOUND),
+                    spatial_memory=spatial,
+                    distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.4},
+                ).eval()
+                cfg = InsertionCfg(spatial_memory=spatial, escape_tilt_deg=45.0,
+                                   wrench_reference_force_min_n=3.0, wrench_reference_force_max_n=15.0)
+                runner = search_runner(Namespace(steps=4, rnn_hidden=16, rnn_layers=1, mini_batches=2,
+                                                 gsde_resample_steps=25, phase_coef=0.1, phase_lr=1e-3,
+                                                 spatial_memory=spatial, height_coef=0.5))
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    ckpt = root / "checkpoint.pt"
+                    torch.save({"iter": 7, "actor_state_dict": actor.state_dict(),
+                                "infos": {"environment": asdict(cfg), "runner": runner,
+                                          "contract": contract(cfg, runner)}}, ckpt)
+                    export(ckpt, root / "jit", samples=100)
+                    if importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"):
+                        rep = export_onnx(ckpt, root / "onnx", samples=100, check_ood=False)
+                        self.assertLess(rep["ood"]["h1_max_action_pos"], DEFAULT_ACTION_BOUND[0] * (1 + 1e-5))
+                        self.assertLess(rep["ood"]["h1_max_action_rot"], DEFAULT_ACTION_BOUND[1] * (1 + 1e-5))
+                        self.assertLess(rep["ood"]["h2_max_quat_sign_error"], 1e-5)
+
+        # 4) orientation_cost 自由空间下限与大角度远场项
+        cfg_ori = InsertionCfg(orientation_free_air_weight=0.15, orientation_far_weight=0.5, escape_tilt_deg=45.0)
+        c15 = orientation_cost(cfg_ori, torch.tensor([0.04]), torch.tensor([0.015]),
+                               torch.tensor([math.radians(15)]), torch.tensor([0.0]))
+        c30 = orientation_cost(cfg_ori, torch.tensor([0.04]), torch.tensor([0.015]),
+                               torch.tensor([math.radians(30)]), torch.tensor([0.0]))
+        self.assertGreater(float(c15), 0.1)
+        self.assertGreater(float(c30 - c15), 0.15)
 
     def test_gsde_noise_is_state_dependent_consistent_and_matches_likelihood(self):
         torch.manual_seed(0)
@@ -366,7 +520,7 @@ class SearchPriorTests(unittest.TestCase):
                              distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.4,
                                                "std_range": (0.02, 1.0), "resample_steps": 3},
                              rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=1)
-        dist = model.distribution
+        dist: Any = model.distribution
         with torch.no_grad():
             first = model(obs, stochastic_output=True)
             mean, std = dist.mean, dist.std

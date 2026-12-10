@@ -7,6 +7,7 @@ step_outcome，并在自己的 __init__ 末尾调用 reset；执行器 mixin 由
 import logging
 import math
 from contextlib import nullcontext
+from typing import Any
 
 import mujoco_warp as mjwarp
 import torch
@@ -49,6 +50,9 @@ def wrench_deadzone(wrench: torch.Tensor, width: torch.Tensor) -> torch.Tensor:
 class SimulationGroup(Actuator):
     """同一工具形状的一组并行仿真"""
 
+    geometry: Any
+    wall_friction: torch.Tensor
+
     def __init__(self, shape: str, cfg: InsertionCfg, device: str):
         self.cfg, self.device, self.n = cfg, device, cfg.envs_per_shape
         self.shape = shape
@@ -57,6 +61,8 @@ class SimulationGroup(Actuator):
         self.generator = torch.Generator(device=device).manual_seed(
             cfg.seed + ALL_SHAPES.index(shape) * 10007)
         self.difficulty = 0.0 if cfg.training else 1.0
+        # 独立位姿课程标量（0-d GPU 张量，原地更新以保持掩码重置 CUDA Graph 持续命中）
+        self.pose_difficulty_t = torch.tensor(0.0 if cfg.training else 1.0, device=device)
         self.constants: dict[tuple[float, ...], torch.Tensor] = {}
         self.noise_scale = cfg.noise_scale(0)
         # ADR 收拢阶段的回合噪声系数下限
@@ -81,6 +87,8 @@ class SimulationGroup(Actuator):
         self.last_action = torch.zeros(self.n, 6, device=device)
         self.wrench = torch.zeros(self.n, 6, device=device)
         self.wrench_bias = torch.zeros_like(self.wrench)
+        self.gravity_delta_mass = torch.zeros(self.n, 1, device=device)
+        self.gravity_delta_com = torch.zeros(self.n, 3, device=device)
         self.raw_wrench = torch.zeros_like(self.wrench)
         self.last_raw_wrench = torch.zeros_like(self.wrench)
         self.filtered_sensor = torch.zeros_like(self.wrench)
@@ -325,6 +333,15 @@ class SimulationGroup(Actuator):
                 self.sample_wrench_bias(n, cfg.moment_bias)), -1) * scale
         else:
             self.wrench_bias.index_fill_(0, ids, 0)
+        if (cfg.gravity_residual_mass_fraction > 0 or cfg.gravity_residual_com_m > 0) and cfg.dynamics != "nominal":
+            self.gravity_delta_mass[ids] = (
+                self.uniform(n, 1, -cfg.gravity_residual_mass_fraction, cfg.gravity_residual_mass_fraction)
+                * self.down_mass[ids] * scale)
+            self.gravity_delta_com[ids] = (
+                self.uniform(n, 3, -cfg.gravity_residual_com_m, cfg.gravity_residual_com_m) * scale)
+        else:
+            self.gravity_delta_mass.index_fill_(0, ids, 0)
+            self.gravity_delta_com.index_fill_(0, ids, 0)
         if cfg.wrench_hysteresis_fraction == 0 or cfg.dynamics == "nominal":
             self.sensor_hysteresis.index_fill_(0, ids, 0)
         elif cfg.dynamics == "real":
@@ -343,6 +360,18 @@ class SimulationGroup(Actuator):
             self.delay.index_fill_(0, ids, 0)
         elif cfg.dynamics == "real":
             self.delay.index_fill_(0, ids, 1)
+
+    def sensor_bias(self, q: torch.Tensor) -> torch.Tensor:
+        """工具系尖端力旋量偏置：常值零偏 + 姿态相关重力补偿残差（δm·Rᵀg 与 r_com×b_F + m·δc×Rᵀg）"""
+        cfg = self.cfg
+        if cfg.gravity_residual_mass_fraction == 0 and cfg.gravity_residual_com_m == 0:
+            return self.wrench_bias
+        g_world = self.constant(0.0, 0.0, -9.81).expand(self.n, 3)
+        g_local = rotate(quat_inv(q), g_world)
+        b_f = self.gravity_delta_mass * g_local
+        r_com = self.com_offset - self.nominal_offset
+        b_m = torch.linalg.cross(r_com, b_f) + self.down_mass * torch.linalg.cross(self.gravity_delta_com, g_local)
+        return self.wrench_bias + torch.cat((b_f, b_m), dim=-1)
 
     def place_tool(self, ids: torch.Tensor, pos: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
         """真实尖端置于 pos、姿态 q 且静止；策略目标与执行器状态从此处开始，返回控制器认为的尖端位置"""

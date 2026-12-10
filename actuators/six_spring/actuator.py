@@ -4,6 +4,7 @@
 """
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from mujoco import MjModel
@@ -27,8 +28,13 @@ from ..admittance import (
 )
 from ..base import PLANT_FEATURES, Actuator
 
+if TYPE_CHECKING:
+    from simulation.group import SimulationGroup as _HostBase
+else:
+    _HostBase = Actuator
 
-class SixSpring(Actuator):
+
+class SixSpring(_HostBase):
     def init_actuator(self) -> None:
         cfg, device, n = self.cfg, self.device, self.n
         low, high, rot_low, rot_high = cfg.train_stiffness
@@ -61,7 +67,7 @@ class SixSpring(Actuator):
     def build_actuator_model(self) -> MjModel:
         return build_model(self.geometry, -0.05 * self.cfg.scale if self.cfg.tip_com else 0.0)
 
-    def _log_sample(self, n: int, columns: int, bounds: tuple[float, float]) -> torch.Tensor:
+    def _log_sample(self, n: int, columns: int, bounds: tuple[float, ...]) -> torch.Tensor:
         low, high = math.log(bounds[0]), math.log(bounds[1])
         if self.cfg.dynamics in ("nominal", "real"):
             return torch.full((n, columns), math.exp((low + high) / 2), device=self.device)
@@ -93,7 +99,7 @@ class SixSpring(Actuator):
             self.mass[ids] = torch.ones(n, 1, device=self.device) if fixed else self.uniform(n, 1, 0.7, 1.5)
         self.apparent_mass[ids] = self.mass[ids]
 
-        if cfg.inertia_min_kgm2 is not None:
+        if cfg.inertia_min_kgm2 is not None and cfg.inertia_max_kgm2 is not None:
             self.inertia[ids] = self._log_sample(n, 1, (cfg.inertia_min_kgm2, cfg.inertia_max_kgm2)).expand(n, 3) * cfg.scale**2
         elif cfg.dynamics == "nominal":
             self.inertia.index_fill_(0, ids, 0.003 * cfg.scale**2)
@@ -238,7 +244,7 @@ class SixSpring(Actuator):
 
         if self.admittance is not None:
             # 200 Hz 隐式导纳外环 + 1 kHz 解耦内环：位姿与外力反馈按 impedance_delay_ms 延迟，本地阻尼零延迟
-            sensed = self._delayed_feedback(torch.cat((p_tip, q, self.wrench + self.wrench_bias), -1))
+            sensed = self._delayed_feedback(torch.cat((p_tip, q, self.wrench + self.sensor_bias(q)), -1))
             sensed_p, sensed_q, sensed_wrench = sensed.split((3, 4, 6), -1)
             if self.substep % self.adm_period == 0:
                 p_ref, r_ref, ff = self.admittance.step(

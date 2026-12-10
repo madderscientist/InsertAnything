@@ -1,7 +1,7 @@
 """循环 PPO + 空中力旋量观测平滑正则、阶段/刚度/高度辅助头，支持子类经钩子扩展算法"""
 
 import math
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -21,6 +21,8 @@ class SmoothPPO(PPO):
                  smooth_moment_std: float = 0.05, phase_coef: float = 0.0, phase_learning_rate: float = 1e-3,
                  height_coef: float = 0.0, stiffness_coef: float = 0.0, stiffness_learning_rate: float = 1e-3,
                  actor_min_lr: float = DEFAULT_ACTOR_MIN_LR, critic_learning_rate: float | Literal["actor"] = "actor",
+                 target_std: float | None = None, entropy_dual_lr: float = 1e-4, entropy_dual_rho: float = 0.01,
+                 entropy_alpha_max: float = 0.05, std_lr_scale: float = 1.0,
                  **kwargs) -> None:
         # 兼容旧检查点 runner 配置中的已退役参数（仅零值时忽略）
         for legacy in ("map_coef", "map_learning_rate", "reference_coef"):
@@ -30,6 +32,12 @@ class SmoothPPO(PPO):
         torch.backends.cuda.matmul.allow_tf32 = False
         if not 0 < actor_min_lr <= 1e-2:
             raise ValueError("actor_min_lr must be in (0, 1e-2]")
+        if not math.isfinite(std_lr_scale) or not 0 < std_lr_scale <= 1.0:
+            raise ValueError("std_lr_scale must be finite and in (0, 1]")
+        if not (math.isfinite(entropy_dual_lr) and entropy_dual_lr >= 0
+                and math.isfinite(entropy_dual_rho) and entropy_dual_rho >= 0
+                and math.isfinite(entropy_alpha_max) and entropy_alpha_max >= 0):
+            raise ValueError("entropy dual parameters must be finite and nonnegative")
         follows_actor = critic_learning_rate == "actor"
         if not follows_actor and (not isinstance(critic_learning_rate, (int, float))
                                   or not 0 < critic_learning_rate < math.inf):
@@ -52,26 +60,68 @@ class SmoothPPO(PPO):
         self.height_coef = height_coef
         self.spatial_start = None
         self.memory: torch.Tensor | None = None
+        self.entropy_dual_lr = float(entropy_dual_lr)
+        self.entropy_dual_rho = float(entropy_dual_rho)
+        self.entropy_alpha_max = float(entropy_alpha_max)
+        self.entropy_alpha = 0.0
+        self.target_entropy: float | None = None
+        self.set_target_std(target_std)
 
         critic_lr = self.learning_rate if follows_actor else critic_learning_rate
-        phase_params = list(self.critic.phase_head.parameters()) if phase_coef > 0 else []
-        stiffness_params = list(self.critic.stiffness_head.parameters()) if stiffness_coef > 0 else []
+        actor_params = list(self.actor.parameters())
+        dist = getattr(self.actor, "distribution", None)
+        dist_params = list(dist.parameters()) if dist is not None else []
+        dist_set = set(dist_params)
+        split_std = std_lr_scale < 1.0 and bool(dist_params)
+        self.std_param_indices = tuple(i for i, p in enumerate(actor_params) if p in dist_set) if split_std else ()
+        self.num_actor_params = len(actor_params)
+
+        phase_head = getattr(self.critic, "phase_head", None)
+        stiffness_head = getattr(self.critic, "stiffness_head", None)
+        phase_params = list(phase_head.parameters()) if phase_coef > 0 and phase_head is not None else []
+        stiffness_params = list(stiffness_head.parameters()) if stiffness_coef > 0 and stiffness_head is not None else []
         aux_params = set(phase_params + stiffness_params)
-        groups = [{"params": list(self.actor.parameters())},
-                  {"params": [p for p in self.critic.parameters() if p not in aux_params], "lr": critic_lr}]
+        # param_groups[0] 保持为全速 actor 主体，确保 rsl_rl.PPO.load 读回主学习率
+        groups: list[dict[str, Any]] = (
+            [{"params": [p for p in actor_params if p not in dist_set]},
+             {"params": dist_params, "lr": self.learning_rate * std_lr_scale}]
+            if split_std else [{"params": actor_params}])
+        adaptive_scales = [1.0, std_lr_scale] if split_std else [1.0]
+        groups.append({"params": [p for p in self.critic.parameters() if p not in aux_params], "lr": critic_lr})
+        if follows_actor:
+            adaptive_scales.append(1.0)
         if phase_params:
             groups.append({"params": phase_params, "lr": phase_learning_rate})
         if stiffness_params:
             groups.append({"params": stiffness_params, "lr": stiffness_learning_rate})
         if aux_params:
-            self.actor.rnn.register_forward_hook(self.store_memory)
+            getattr(self.actor, "rnn").register_forward_hook(self.store_memory)
         self.optimizer = type(self.optimizer)(groups, lr=self.learning_rate)
-        self.num_adaptive_groups = 2 if follows_actor else 1
+        self.adaptive_scales = tuple(adaptive_scales)
+        self.num_adaptive_groups = len(self.adaptive_scales)
         self.fixed_rates = [g["lr"] for g in self.optimizer.param_groups[self.num_adaptive_groups:]]
 
+    def set_target_std(self, target_std: float | None) -> None:
+        if target_std is None:
+            self.target_entropy = None
+            return
+        if not math.isfinite(target_std) or target_std <= 0:
+            raise ValueError("target_std must be None or finite and positive")
+        dist = self._raw_actor.distribution
+        assert dist is not None
+        dim = dist.output_dim
+        self.target_entropy = dim * (0.5 * math.log(2.0 * math.pi * math.e) + math.log(target_std))
+
     def apply_adaptive_rate(self) -> None:
-        for group in self.optimizer.param_groups[:self.num_adaptive_groups]:
-            group["lr"] = self.learning_rate
+        for group, scale in zip(self.optimizer.param_groups[:self.num_adaptive_groups],
+                                self.adaptive_scales, strict=True):
+            group["lr"] = self.learning_rate * scale
+
+    def save(self) -> dict:
+        saved = super().save()
+        if self.target_entropy is not None:
+            saved["entropy_alpha"] = self.entropy_alpha
+        return saved
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
         saved = loaded_dict.get("optimizer_state_dict")
@@ -80,12 +130,21 @@ class SmoothPPO(PPO):
             ids = [i for group in saved["param_groups"] for i in group["params"]]
             if len(ids) != sum(len(group["params"]) for group in groups):
                 raise ValueError("checkpoint optimizer parameter count does not match the model")
+            if self.std_param_indices:
+                # 旧检查点 actor 参数未拆分：按索引把 std 参数移到 actor 主体之后，逐张量保留 Adam 动量
+                std_set = set(self.std_param_indices)
+                actor_ids = ids[:self.num_actor_params]
+                ids = ([actor_ids[i] for i in range(self.num_actor_params) if i not in std_set]
+                       + [actor_ids[i] for i in self.std_param_indices]
+                       + ids[self.num_actor_params:])
             regrouped, start = [], 0
             for group in groups:
                 regrouped.append({**saved["param_groups"][0], "params": ids[start:start + len(group["params"])]})
                 start += len(group["params"])
             loaded_dict = {**loaded_dict, "optimizer_state_dict": {**saved, "param_groups": regrouped}}
         loaded = super().load(loaded_dict, load_cfg, strict)
+        if self.target_entropy is not None and "entropy_alpha" in loaded_dict:
+            self.entropy_alpha = min(self.entropy_alpha_max, max(0.0, float(loaded_dict["entropy_alpha"])))
         self.apply_adaptive_rate()
         for group, rate in zip(self.optimizer.param_groups[self.num_adaptive_groups:], self.fixed_rates, strict=True):
             group["lr"] = rate
@@ -97,16 +156,17 @@ class SmoothPPO(PPO):
 
     def phase_loss(self, batch) -> tuple[torch.Tensor, torch.Tensor]:
         labels = unpad_trajectories(batch.observations["phase"], batch.masks).flatten()
-        logits = self._raw_critic.phase_head(self.memory).flatten(0, -2)
+        logits = getattr(self._raw_critic, "phase_head")(self.memory).flatten(0, -2)
         return nn.functional.cross_entropy(logits, labels), (logits.argmax(-1) == labels).float().mean()
 
     def stiffness_loss(self, batch) -> tuple[torch.Tensor, torch.Tensor]:
-        target = unpad_trajectories(batch.observations["stiffness"], batch.masks)
-        weight = 1 - unpad_trajectories(batch.observations["free_air"], batch.masks)
+        target: torch.Tensor = unpad_trajectories(batch.observations["stiffness"], batch.masks)
+        free_air: torch.Tensor = unpad_trajectories(batch.observations["free_air"], batch.masks)
+        weight: torch.Tensor = torch.ones_like(free_air) - free_air
         count = weight.sum().clamp_min(1.) * target.shape[-1]
-        squared = ((self._raw_critic.stiffness_head(self.memory) - target).square() * weight).sum()
+        squared = ((getattr(self._raw_critic, "stiffness_head")(self.memory) - target).square() * weight).sum()
         mse = squared / count
-        mean = (target * weight).sum((0, 1)) / weight.sum().clamp_min(1.)
+        mean = torch.sum(target * weight, dim=(0, 1)) / weight.sum().clamp_min(1.)
         variance = ((target - mean).square() * weight).sum() / count
         return mse, (squared.detach() / count) / variance.clamp_min(1e-6)
 
@@ -152,8 +212,13 @@ class SmoothPPO(PPO):
         size = self.storage.num_envs // self.num_mini_batches
         if self.spatial_start is not None:
             totals.update(height=0., height_mae_mm=0.)
+        if self.target_entropy is not None:
+            totals["entropy_alpha"] = 0.
         updates = 0
         for index, batch in enumerate(generator):
+            assert (batch.observations is not None and batch.advantages is not None
+                    and batch.actions is not None and batch.old_actions_log_prob is not None
+                    and batch.old_distribution_params is not None)
             envs = slice(index % self.num_mini_batches * size, (index % self.num_mini_batches + 1) * size)
             if self.spatial_start is not None:
                 grid, coarse = self.spatial_start
@@ -191,7 +256,21 @@ class SmoothPPO(PPO):
                 -advantages * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)).mean()
             value_loss = self.value_loss(batch)
             mean_entropy = entropy.mean()
-            loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * mean_entropy
+            entropy_coef = self.entropy_coef
+            if self.target_entropy is not None:
+                # 增广拉格朗日对偶目标熵：E[H(π)] >= H_target，积分项 α 消除稳态误差，比例项 ρ 抑制振荡
+                with torch.inference_mode():
+                    global_entropy = mean_entropy.detach().clone()
+                    if self.is_multi_gpu:
+                        torch.distributed.all_reduce(global_entropy, op=torch.distributed.ReduceOp.SUM)
+                        global_entropy /= self.gpu_world_size
+                    deficit = self.target_entropy - float(global_entropy)
+                    self.entropy_alpha = min(self.entropy_alpha_max,
+                                             max(0.0, self.entropy_alpha + self.entropy_dual_lr * deficit))
+                entropy_coef = min(self.entropy_alpha_max,
+                                   self.entropy_alpha + self.entropy_dual_rho * max(0.0, deficit))
+                totals["entropy_alpha"] += entropy_coef
+            loss = surrogate_loss + self.value_loss_coef * value_loss - entropy_coef * mean_entropy
             # 须在平滑正则再次前向覆盖 memory 之前计算
             phase = phase_accuracy = torch.zeros((), device=self.device)
             if self.phase_coef > 0:
@@ -202,8 +281,10 @@ class SmoothPPO(PPO):
                 stiffness, stiffness_residual = self.stiffness_loss(batch)
                 loss = loss + self.stiffness_coef * stiffness
             if self.spatial_start is not None:
+                assert batch.masks is not None
                 target = unpad_trajectories(batch.observations[HEIGHT_TARGET], batch.masks)
-                height_loss, height_error = self._raw_actor.spatial.height_loss(target, None, None)
+                spatial = getattr(self._raw_actor, "spatial")
+                height_loss, height_error = spatial.height_loss(target, None, None)
                 loss = loss + self.height_coef * height_loss
                 totals["height"] += height_loss.detach().item()
                 totals["height_mae_mm"] += height_error.item()
@@ -236,7 +317,8 @@ class SmoothPPO(PPO):
         totals = self.finish_update(totals)
         self.storage.clear()
         batch_slots = self.num_learning_epochs * self.num_mini_batches
-        return {key: value / max(1, updates if key == "kl" else batch_slots) for key, value in totals.items()}
+        return {key: value / max(1, updates if key in ("kl", "entropy_alpha") else batch_slots)
+                for key, value in totals.items()}
 
     def adapt_learning_rate(self, kl_mean: torch.Tensor, updates: int) -> bool:
         """按本批跨卡平均 KL 调整学习率（由 rank 0 广播）；返回 True 则提前结束本轮更新"""
