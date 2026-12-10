@@ -11,3 +11,6 @@ runs/
 *.jsonl
 *.tmp
 events.out.tfevents.*
+.amltconfig
+amlt_outputs/
+experiments/

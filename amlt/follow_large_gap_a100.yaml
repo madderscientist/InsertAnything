@@ -1,0 +1,72 @@
+# 8×A100 跑满：基于 b13_nt checkpoint 热启动，对齐当前六弹簧 sim2real 域（10-22 ms 延迟、内环刚度随机化、
+# 静摩擦 1.8/0.12/0.08、传感器死区+2%滞回）并开启 10 cm / 20° 大间隔与静态单目标（preview=0）捕获
+description: InsertAnything 6D trajectory following large-gap (10 cm) + sim2real domain, warm-started from b13_nt on 8xA100
+
+target:
+  service: manifold
+  name: palisades33
+  workspace_name: eaiws
+
+environment:
+  registry: eaiacr.azurecr.io
+  image: sig/ubuntu2204-cu126-py312-torch214x:latest
+
+code:
+  local_dir: $CONFIG_DIR/..
+  git_repo: https://github.com/madderscientist/InsertAnything
+
+jobs:
+  - name: follow_six_adm_sim2real_gap_a100x8
+    tags:
+      - "msr-project:insertanything"
+      - "msr-job-type:training"
+    sku: NDv4:G8
+    priority: high
+    sla_tier: Premium
+    identity: managed
+    process_count_per_node: 1
+    command: |-
+      set -euo pipefail
+
+      bash amlt/setup_env.sh /scratch/insert-venv
+      source /scratch/insert-venv/bin/activate
+      python -c "import torch; assert torch.cuda.device_count() == 8"
+
+      export PYTHONUNBUFFERED=1
+      export OMP_NUM_THREADS=1
+      export MKL_NUM_THREADS=1
+      export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+      # 预检：单测 + 满规模（16384 环境 / 16384 批）热启动 2 轮冒烟，确认大间隔 + 新 sim2real 域无 NaN/OOM
+      CUDA_VISIBLE_DEVICES=0 python -m unittest -f test.test_follow_trajectory
+      CUDA_VISIBLE_DEVICES=0 python -m unittest -f test.test_actuators -k PurePiperSixSpring
+      CUDA_VISIBLE_DEVICES=0 python -u -m follow_wm.train_wm --output /scratch/smoke_gap \
+        --actuator six_spring --domain pure_piper_sim2real --blind --gamma 0.97 \
+        --envs 16384 --wm-batch 16384 --critic-batches 8 \
+        --no-action-observation --no-step-observation --value-weight 0 \
+        --init init_ckpts/wm_six_b13_nt_s1.ckpt --init-actor-only \
+        --initial-gap-m 0.10 --initial-gap-prob 0.5 --initial-gap-rot-deg 20 --static-target-prob 0.3 \
+        --pos-asinh-m 0.01 --actor-norm-clip 0 --far-pos-slope 10.0 --far-rot-slope 1.0 \
+        --iterations 2 --warmup-steps 16 --wm-pretrain 10 --eval-interval 2 --eval-steps 4 --save-interval 2
+      rm -rf /scratch/smoke_gap
+
+      # 8×A100 满载（16384 env/卡，5000 轮），全部基于 b13_nt_s1/s2 热启动 actor + 新域重训 WM：
+      # GPU 0-3 (4 seeds): 主配置（gap_prob=0.5, static_prob=0.3, far_pos=10, far_rot=1, asinh=10mm, lr=3e-4）
+      # GPU 4-5 (2 seeds): 更强远场牵引（far_pos=20, far_rot=2），对比远距捕获速度 vs 亚毫米跟踪精度
+      # GPU 6-7 (2 seeds): 低学习率保精（gap_prob=0.3, static_prob=0.2, actor_lr=1.5e-4）
+      bash amlt/run_follow.sh 5000 \
+        wm_gap_main_s1:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,1,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s1.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.5,--initial-gap-rot-deg,20,--static-target-prob,0.3,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,10.0,--far-rot-slope,1.0 \
+        wm_gap_main_s2:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,2,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s2.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.5,--initial-gap-rot-deg,20,--static-target-prob,0.3,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,10.0,--far-rot-slope,1.0 \
+        wm_gap_main_s3:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,3,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s1.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.5,--initial-gap-rot-deg,20,--static-target-prob,0.3,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,10.0,--far-rot-slope,1.0 \
+        wm_gap_main_s4:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,4,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s2.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.5,--initial-gap-rot-deg,20,--static-target-prob,0.3,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,10.0,--far-rot-slope,1.0 \
+        wm_gap_fast_s1:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,1,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s1.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.5,--initial-gap-rot-deg,20,--static-target-prob,0.3,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,20.0,--far-rot-slope,2.0 \
+        wm_gap_fast_s2:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,2,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s2.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.5,--initial-gap-rot-deg,20,--static-target-prob,0.3,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,20.0,--far-rot-slope,2.0 \
+        wm_gap_fine_s1:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,1,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s1.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.3,--initial-gap-rot-deg,20,--static-target-prob,0.2,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,10.0,--far-rot-slope,1.0,--actor-lr,1.5e-4 \
+        wm_gap_fine_s2:--actuator,six_spring,--domain,pure_piper_sim2real,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,2,--no-action-observation,--no-step-observation,--value-weight,0,--init,init_ckpts/wm_six_b13_nt_s2.ckpt,--init-actor-only,--initial-gap-m,0.10,--initial-gap-prob,0.3,--initial-gap-rot-deg,20,--static-target-prob,0.2,--pos-asinh-m,0.01,--actor-norm-clip,0,--far-pos-slope,10.0,--far-rot-slope,1.0,--actor-lr,1.5e-4
+
+    submit_args:
+      env:
+        MKL_THREADING_LAYER: GNU
+        # 镜像预设 EGL 但无 libEGL，训练不渲染
+        MUJOCO_GL: disable
+        _AZUREML_SINGULARITY_JOB_UAI: /subscriptions/b069070b-b0db-4af5-9d76-0f329c377f9e/resourceGroups/eaiws/providers/Microsoft.ManagedIdentity/userAssignedIdentities/eaiws4storage

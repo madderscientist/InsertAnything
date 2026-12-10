@@ -1,0 +1,65 @@
+# 跟随训练多种子：单节点 8×A100，每卡一组（六弹簧 real2sim 困难配置，特权/盲 actor），说明见 amlt/README.md
+# 提交（代码副本根目录）: micromamba run -n amlt amlt run amlt/follow_a100.yaml <实验名> -y -d "<说明>"
+description: InsertAnything 6D trajectory following, 8 independent single-GPU runs on one A100 node
+
+target:
+  service: manifold
+  name: palisades33
+  workspace_name: eaiws
+
+environment:
+  registry: eaiacr.azurecr.io
+  image: sig/ubuntu2204-cu126-py312-torch214x:latest
+
+code:
+  local_dir: $CONFIG_DIR/..
+  git_repo: https://github.com/madderscientist/InsertAnything
+
+jobs:
+  - name: follow_six_adm_blind_a100x8
+    tags:
+      - "msr-project:insertanything"
+      - "msr-job-type:training"
+    sku: NDv4:G8
+    priority: high
+    sla_tier: Premium
+    identity: managed
+    process_count_per_node: 1
+    command: |-
+      set -euo pipefail
+
+      bash amlt/setup_env.sh /scratch/insert-venv
+      source /scratch/insert-venv/bin/activate
+      python -c "import torch; assert torch.cuda.device_count() == 8"
+
+      export PYTHONUNBUFFERED=1
+      export OMP_NUM_THREADS=1
+      export MKL_NUM_THREADS=1
+      export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+      # 预检：单测 + 满规模（16384 环境 / 16384 批）2 轮冒烟，确认 40GB A100 显存与吞吐无误
+      CUDA_VISIBLE_DEVICES=0 python -m unittest -f test.test_follow_trajectory
+      CUDA_VISIBLE_DEVICES=0 python -m unittest -f test.test_actuators -k PurePiperSixSpring
+      CUDA_VISIBLE_DEVICES=0 python -u -m follow_wm.train_wm --output /scratch/smoke_six \
+        --actuator six_spring --domain pure_piper --blind --envs 16384 --wm-batch 16384 --critic-batches 8 \
+        --iterations 2 --warmup-steps 16 --wm-pretrain 10 --eval-interval 2 --eval-steps 4 --save-interval 2 --gamma 0.97
+      rm -rf /scratch/smoke_six
+
+      # 8×A100 全部跑修正后的解耦导纳六弹簧纯盲 WM 跟随（PURE_PIPER_PLANT，16384 环境/卡打满 GPU，γ=0.97，5000 轮）：
+      # 前 4 卡为 13 维记忆（与插入同构：delta 位姿 + 力）+ 60 维预瞄，后 4 卡为 25 维完整盲记忆 + 60 维预瞄；各有/无 critic 末端价值各 2 种子
+      bash amlt/run_follow.sh 5000 \
+        wm_six_b13_s1:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,1,--no-action-observation,--no-step-observation \
+        wm_six_b13_s2:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,2,--no-action-observation,--no-step-observation \
+        wm_six_b13_nt_s1:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,1,--no-action-observation,--no-step-observation,--value-weight,0 \
+        wm_six_b13_nt_s2:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,2,--no-action-observation,--no-step-observation,--value-weight,0 \
+        wm_six_b25_s1:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,1 \
+        wm_six_b25_s2:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,2 \
+        wm_six_b25_nt_s1:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,1,--value-weight,0 \
+        wm_six_b25_nt_s2:--actuator,six_spring,--domain,pure_piper,--blind,--gamma,0.97,--envs,16384,--wm-batch,16384,--critic-batches,8,--seed,2,--value-weight,0
+
+    submit_args:
+      env:
+        MKL_THREADING_LAYER: GNU
+        # 镜像预设 EGL 但无 libEGL，训练不渲染
+        MUJOCO_GL: disable
+        _AZUREML_SINGULARITY_JOB_UAI: /subscriptions/b069070b-b0db-4af5-9d76-0f329c377f9e/resourceGroups/eaiws/providers/Microsoft.ManagedIdentity/userAssignedIdentities/eaiws4storage
