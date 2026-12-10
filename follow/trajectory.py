@@ -175,10 +175,10 @@ def sample_trajectory(cfg: TrajectoryCfg, start_p: Tensor, start_q: Tensor, step
 
     # 各段内采样峰值，按 v ∝ 1/c、a ∝ 1/c² 统一放慢
     tau = torch.linspace(0., 1., CHECK_POINTS, device=device).view(1, 1, -1)
-    args = [t.unsqueeze(2) for t in (x[:, :-1], x[:, 1:], v[:, :-1], v[:, 1:])]
+    p0, p1, v0, v1 = (t.unsqueeze(2) for t in (x[:, :-1], x[:, 1:], v[:, :-1], v[:, 1:]))
     h = duration.view(n, segments, 1, 1)
-    velocity = hermite(*args, h, tau, order=1)
-    acceleration = hermite(*args, h, tau, order=2)
+    velocity = hermite(p0, p1, v0, v1, h, tau, order=1)
+    acceleration = hermite(p0, p1, v0, v1, h, tau, order=2)
 
     def peak(values: Tensor) -> Tensor:
         return torch.linalg.vector_norm(values, dim=-1).flatten(1).amax(-1)
@@ -227,11 +227,11 @@ def sample_joint_trajectory(cfg: TrajectoryCfg, kinematics, tip: Tensor, steps: 
     v = knot_velocities(x, times, flow, stopped)
 
     tau = torch.linspace(0., 1., CHECK_POINTS, device=device).view(1, 1, -1)
-    args = [t.unsqueeze(2) for t in (x[:, :-1], x[:, 1:], v[:, :-1], v[:, 1:])]
+    p0, p1, v0, v1 = (t.unsqueeze(2) for t in (x[:, :-1], x[:, 1:], v[:, :-1], v[:, 1:]))
     h = duration.view(n, segments, 1, 1)
-    q_chk = hermite(*args, h, tau, order=0)
-    vel = hermite(*args, h, tau, order=1)
-    acc = hermite(*args, h, tau, order=2)
+    q_chk = hermite(p0, p1, v0, v1, h, tau, order=0)
+    vel = hermite(p0, p1, v0, v1, h, tau, order=1)
+    acc = hermite(p0, p1, v0, v1, h, tau, order=2)
 
     # 在每段 5 个检查点用几何雅可比算末端线/角速度峰值，分块以控制显存
     idx5 = torch.tensor((0, 4, 8, 12, 16), device=device)

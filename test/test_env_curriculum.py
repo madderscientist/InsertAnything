@@ -4,6 +4,7 @@ import math
 from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -28,7 +29,7 @@ from actuators.six_spring import SixSpring
 
 class RewardAndCurriculumUnitTests(unittest.TestCase):
     def test_partial_reset_preserves_each_active_worlds_delayed_targets(self):
-        group = PlantGroup.__new__(PlantGroup)
+        group: Any = PlantGroup.__new__(PlantGroup)
         group.n = 3
         group.everyone = torch.arange(3)
         group.reset_request = torch.tensor([False, True, False])
@@ -53,7 +54,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
 
     def test_curriculum_waits_for_full_cohort_including_slow_failures(self):
         curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
-        env = SimpleNamespace(
+        env: Any = SimpleNamespace(
             noise_curriculum=curriculum, curriculum_pending=[], groups=[],
             curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
         batch = torch.zeros(1000, 5)
@@ -86,7 +87,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
 
     def test_checkpoint_can_flush_curriculum_collected_in_inference_mode(self):
         curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
-        env = SimpleNamespace(
+        env: Any = SimpleNamespace(
             noise_curriculum=curriculum, curriculum_pending=[], groups=[],
             curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
         with torch.inference_mode():
@@ -98,7 +99,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         self.assertEqual(float(logs["curriculum/boundary_success/noise/square"]), 0.5)
 
     def test_adr_cohort_logs_boundary_success_per_dimension(self):
-        env = SimpleNamespace(
+        env: Any = SimpleNamespace(
             noise_curriculum=ADRCurriculum(("square",), 0.002, 0.0001), curriculum_pending=[], groups=[],
             curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
         batch = torch.zeros(1000, 5)
@@ -114,7 +115,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
 
         # ADR 变更日志只播报发生变化的形状与维度区间
         curriculum = ADRCurriculum(("square", "triangle"), 0.002, 0.0001)
-        env2 = SimpleNamespace(
+        env2: Any = SimpleNamespace(
             noise_curriculum=curriculum, curriculum_pending=[], groups=[],
             curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
         batch2 = torch.zeros(400, 5)
@@ -134,7 +135,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         cfg = InsertionCfg(shapes=("triangle",), envs_per_shape=4, shape_randomization=True,
                            training=True, noise_curriculum=True, noise_curriculum_mode="adr",
                            clearance_curriculum=True)
-        group = PlantGroup.__new__(PlantGroup)
+        group: Any = PlantGroup.__new__(PlantGroup)
         group.cfg, group.shape, group.device, group.n = cfg, "triangle", "cpu", 4
         group.clearance = cfg.clearance
         group.length = torch.zeros(4, dtype=torch.long)
@@ -142,7 +143,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         group.episode_boundary = torch.tensor([0, 1, 2, 1], dtype=torch.long)
         group.shape_params = torch.full((4, 4), 0.002)
         group.reset_masked = lambda done: None
-        env = InsertionEnv.__new__(InsertionEnv)
+        env: Any = InsertionEnv.__new__(InsertionEnv)
         env.groups, env.device, env.num_envs = [group], "cpu", 4
         env.policy_steps = env.total_transitions = 0
         env.curriculum_rollout_steps, env.curriculum_distributed = 128, False
@@ -172,7 +173,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
 
     def test_curriculum_counts_first_episodes_and_excludes_later_in_progress_episodes(self):
         curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
-        env = SimpleNamespace(
+        env: Any = SimpleNamespace(
             noise_curriculum=curriculum, curriculum_pending=[], groups=[],
             curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
 
@@ -203,7 +204,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
 
     def test_depth_success_hold_reset_and_safety(self):
         cfg = InsertionCfg(success_opening_required=False)
-        group = SimpleNamespace(
+        group: Any = SimpleNamespace(
             cfg=cfg, geometry=SimpleNamespace(peg_length=0.035, radius=0.01, depth=0.025),
             clearance=0.0001, offset=torch.zeros(1, 3),
             goal=torch.tensor([[0., 0., -0.015]]),
@@ -307,14 +308,17 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             self.assertEqual(sum(mixed), 2560)
             self.assertTrue(all(abs(n-t) <= unit for n, t in zip(mixed, targets)))
         self.assertEqual(adaptive_environment_counts((1, 1, 1), [1., 0., 0.]), (1, 1, 1))
-        for kwargs in ({"shape_env_counts": (1,)}, {"force_bias": -1},
-                       {"moment_bias": float("nan")}, {"adaptive_sampling": True},
-                       {"wrench_bias_distribution": "invalid"},
-                       {"stiction_force": -0.1}, {"stiction_moment": float("nan")},
-                       {"wall_friction_force": -1.}, {"action_cost_cap": 0.},
-                       {"initial_z_min": 0.}, {"initial_z_min": 0.06},
-                       {"initial_z_max": float("nan")}, {"initial_z_max": 0.07},
-                       {"mass_min_kg": 2.0}, {"stiction_force_z": -1.0}):
+        bad_cfgs: tuple[dict[str, Any], ...] = (
+            {"shape_env_counts": (1,)}, {"force_bias": -1},
+            {"moment_bias": float("nan")}, {"adaptive_sampling": True},
+            {"wrench_bias_distribution": "invalid"},
+            {"stiction_force": -0.1}, {"stiction_moment": float("nan")},
+            {"wall_friction_force": -1.}, {"action_cost_cap": 0.},
+            {"initial_z_min": 0.}, {"initial_z_min": 0.06},
+            {"initial_z_max": float("nan")}, {"initial_z_max": 0.07},
+            {"mass_min_kg": 2.0}, {"stiction_force_z": -1.0},
+        )
+        for kwargs in bad_cfgs:
             with self.assertRaises(ValueError):
                 InsertionCfg(**kwargs)
         old = InsertionCfg.from_checkpoint({"envs_per_shape": 512})
@@ -350,7 +354,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         return float(sum(self.terms(**values).values()))
 
     def test_wrench_bias_vector_amplitude_and_legacy_sampling(self):
-        group = SimpleNamespace(
+        group: Any = SimpleNamespace(
             cfg=InsertionCfg(), device="cpu", generator=torch.Generator().manual_seed(42))
         group.uniform = lambda *args: PlantGroup.uniform(group, *args)
         for amplitude in (0.5, 0.1):
@@ -402,11 +406,14 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         torch.testing.assert_close(out[1, 3:], torch.tensor([0.0, 0.0, 0.02], dtype=torch.float64), atol=1e-12, rtol=0)
 
         # 配置校验与向后兼容
-        for bad in ({"force_deadzone": -0.1}, {"moment_deadzone": -0.01},
-                    {"wrench_reference_force_min_n": 3.0},
-                    {"wrench_reference_force_min_n": 10.0, "wrench_reference_force_max_n": 5.0},
-                    {"wall_friction_force": 10.0, "wrench_reference_force_min_n": 3.0,
-                     "wrench_reference_force_max_n": 8.0}):
+        bad_wrench_cfgs: tuple[dict[str, Any], ...] = (
+            {"force_deadzone": -0.1}, {"moment_deadzone": -0.01},
+            {"wrench_reference_force_min_n": 3.0},
+            {"wrench_reference_force_min_n": 10.0, "wrench_reference_force_max_n": 5.0},
+            {"wall_friction_force": 10.0, "wrench_reference_force_min_n": 3.0,
+             "wrench_reference_force_max_n": 8.0},
+        )
+        for bad in bad_wrench_cfgs:
             with self.assertRaises(ValueError):
                 InsertionCfg(**bad)
         legacy = InsertionCfg.from_checkpoint({})
@@ -534,7 +541,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             with self.subTest(shape=shape):
                 g = geometry(shape)
                 peg_polygon = torch.tensor(g.peg_polygon, dtype=q.dtype)
-                group = SimpleNamespace(
+                group: Any = SimpleNamespace(
                     shape=shape, geometry=g, clearance=g.clearance, peg_polygon=peg_polygon,
                     geo=PreparedGeometry(g, torch.tensor(g.hole_polygon, dtype=q.dtype), peg_polygon),
                     shape_params=q.new_tensor(g.definition.nominal_params(g)).expand(len(q), -1))
@@ -591,6 +598,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
 
     def test_free_air_action_change_squared(self):
         cfg = replace(InsertionCfg(), free_air_action_change_squared=True)
+        assert cfg.free_air_action_change_cost_per_second is not None
         actions = torch.tensor([[0.5, 0, 0, 0, 0, 0], [3., 0, 0, 0, 0, 0]] * 2)
         contact = torch.tensor([False, False, True, True])
         _, cost = action_costs(cfg, actions, torch.zeros_like(actions), contact)
@@ -646,7 +654,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
                 InsertionCfg(z_outer_cost_weight=bad_weight)
 
     def test_six_spring_impedance_stiction_deadband(self):
-        group = SimpleNamespace(
+        group: Any = SimpleNamespace(
             gain_q=torch.tensor([[1., 0., 0., 0.]], dtype=torch.float64),
             k=torch.tensor([[200., 200., 200., 4., 4., 4.]], dtype=torch.float64),
             d=torch.tensor([[10., 10., 10., 1., 1., 1.]], dtype=torch.float64),
@@ -728,7 +736,10 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             InsertionCfg(noise_curriculum=True, noise_curriculum_mode="adr",
                          shape_randomization=True, shapes=("square",))
-        for values in ({"time_cost_per_second": 0}, {"safety_failure_penalty": 1}, {"noise_curriculum_mode": "success"}):
+        bad_adr: tuple[dict[str, Any], ...] = (
+            {"time_cost_per_second": 0}, {"safety_failure_penalty": 1}, {"noise_curriculum_mode": "success"},
+        )
+        for values in bad_adr:
             with self.assertRaises(ValueError):
                 InsertionCfg(**values)
 
@@ -1032,6 +1043,7 @@ class BatchedEnvIntegrationTests(unittest.TestCase):
         group = InsertionEnv(cfg, self.device).groups[0]
         group.reset(torch.arange(64, device=self.device))
         distance = (group.sensor_offset - group.nominal_offset)[:, 2]
+        assert cfg.sensor_tip_min_m is not None and cfg.sensor_tip_max_m is not None
         self.assertTrue(bool(((distance >= cfg.sensor_tip_min_m - 1e-6)
                               & (distance <= cfg.sensor_tip_max_m + 1e-6)).all()))
         self.assertIsNone(InsertionCfg.from_checkpoint({}).sensor_tip_min_m)

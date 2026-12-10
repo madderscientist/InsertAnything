@@ -79,7 +79,7 @@ class EnvScene:
             opacity = 1.0 if i in self.peg_ids else 0.95 if i in self.rim_ids else 0.4
             self.handles[i] = self.server.scene.add_mesh_simple(
                 f"{self.root.name}/geom_{i}", mesh.vertices, mesh.faces,
-                color=tuple(int(c*255) for c in rgba[:3]), opacity=opacity, side="double")
+                color=(int(rgba[0]*255), int(rgba[1]*255), int(rgba[2]*255)), opacity=opacity, side="double")
         for handle, key in ((self.prior, "prior"), (self.goal, "goal")):
             handle.visible = key in frame
             if key in frame:

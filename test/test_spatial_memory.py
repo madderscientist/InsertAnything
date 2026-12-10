@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+from typing import Any
 import unittest
 
 import mujoco
@@ -37,6 +38,7 @@ class SpatialMemoryTests(unittest.TestCase):
         m(latent, xy)
         touched = torch.zeros(3, GRID**2, dtype=torch.bool)
         touched.scatter_(1, cells, valid)
+        assert m.grid is not None and m.coarse is not None
         self.assertEqual(m.grid.shape, (3, CHANNELS, GRID, GRID))
         self.assertTrue(torch.equal(m.flat_grid.ne(0).any(-1), touched))
         self.assertEqual(touched.sum(1).tolist(), [9, 4, 0])
@@ -167,7 +169,7 @@ class SpatialMemoryTests(unittest.TestCase):
 
     def test_training_label_projects_observed_cells_into_the_true_hole_frame(self):
         with wp.ScopedDevice("cpu"):
-            g = PlantGroup.__new__(PlantGroup)
+            g: Any = PlantGroup.__new__(PlantGroup)
             g.n, g.device = 2, "cpu"
             g.geometry = geometry("rectangle", 0.0002, 1., None, 0.06, False, 0.025, True)
             model = build_model(g.geometry)
@@ -190,8 +192,8 @@ class SpatialMemoryTests(unittest.TestCase):
         torch.manual_seed(31)
         n, steps = 4, 6
         groups = {"actor": ["actor"], "critic": ["critic"]}
-        actor_cfg = dict(rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=1, hidden_dims=(16,),
-                         spatial_memory=True, distribution_cfg={"class_name": GSDE_DISTRIBUTION})
+        actor_cfg: dict[str, Any] = dict(rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=1, hidden_dims=(16,),
+                                         spatial_memory=True, distribution_cfg={"class_name": GSDE_DISTRIBUTION})
 
         def observations():
             public = torch.randn(n, 13)
@@ -214,7 +216,9 @@ class SpatialMemoryTests(unittest.TestCase):
                     ppo.process_env_step(obs, torch.randn(n), torch.tensor([step == 2, False, step == 4, False]), {})
                 ppo.compute_returns(obs)
             # Same rollout observations and policy must reproduce each stored action likelihood.
+            assert ppo.spatial_start is not None and actor.spatial is not None
             for k, batch in enumerate(storage.recurrent_mini_batch_generator(2, 1)):
+                assert batch.observations is not None and batch.actions is not None and batch.old_actions_log_prob is not None
                 envs = slice(k * 2, (k + 1) * 2)
                 grid, coarse = ppo.spatial_start
                 batch.observations.set_non_tensor(REPLAY, (grid[envs], coarse[envs], storage.dones[:, envs, 0].bool()))
@@ -239,7 +243,7 @@ class SpatialMemoryTests(unittest.TestCase):
                 for _ in range(3):
                     torch.testing.assert_close(actor(obs), restored(only_public))
                 restored.reset()
-                self.assertIsNone(restored.spatial.grid)
+                self.assertIsNone(getattr(restored, "spatial").grid)
 
     def test_onnx_and_jit_export_drop_height_head(self):
         torch.manual_seed(7)

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest.mock import Mock, patch
 
@@ -42,8 +43,8 @@ class PolicyAndViewerTests(unittest.TestCase):
         np.testing.assert_array_equal(visible_wrench_vector(np.zeros(3), 5.), np.zeros(3))
         np.testing.assert_allclose(visible_wrench_vector(np.array([3., -4., 0.]), 5.),
                                    [0.018, -0.024, 0.])
-        self.assertAlmostEqual(np.linalg.norm(
-            visible_wrench_vector(np.array([1000., 0., 0.]), 5.)), 6.)
+        self.assertAlmostEqual(float(np.linalg.norm(
+            visible_wrench_vector(np.array([1000., 0., 0.]), 5.))), 6.)
         np.testing.assert_allclose(visible_wrench_vector(np.array([0.05, 0., 0.]), 5.),
                                    [0.0003, 0., 0.])
 
@@ -57,6 +58,7 @@ class PolicyAndViewerTests(unittest.TestCase):
 
     def test_state_dependent_std_bounds_and_kl(self):
         distribution = self.actor.distribution
+        assert distribution is not None
         outputs = torch.zeros(2, 2, 6)
         outputs[0, 1] = -100
         outputs[1, 1] = 100
@@ -209,7 +211,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
     def test_captured_termination_statistics_match_eager_without_double_counting(self):
         environments = []
         for capture in (False, True):
-            env = LiveInsertionEnv.__new__(LiveInsertionEnv)
+            env: Any = LiveInsertionEnv.__new__(LiveInsertionEnv)
             env.device = "cuda:0"
             env.groups = [SimpleNamespace(shape="square", n=7, cfg=InsertionCfg())]
             env.termination_counts = {"square": torch.zeros(7, dtype=torch.int64, device=env.device)}
@@ -302,7 +304,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         for curriculum, expected in ((adr, (adr.clearance_for("hexagon"), 0.5, 0.5)),
                                      (None, (cfg.clearance, 0.5, 0.9))):
             with self.subTest(curriculum=type(curriculum).__name__), tempfile.TemporaryDirectory() as directory:
-                runner = ContinuousRunner.__new__(ContinuousRunner)
+                runner: Any = ContinuousRunner.__new__(ContinuousRunner)
                 runner.env = SimpleNamespace(groups=[group], advance_noise_curriculum=lambda: {},
                                              noise_curriculum=curriculum, policy_steps=128, total_transitions=256)
                 runner.alg = SimpleNamespace(actor=torch.nn.Identity(), critic=torch.nn.Identity(),
@@ -323,17 +325,19 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             for iteration in (0, 1, 499, 501, 999):
                 self.assertIsNone(archive_checkpoint(output, iteration))
             target = archive_checkpoint(output, 500)
+            assert target is not None
             self.assertEqual(target.name, "checkpoint_00000500.pt")
             self.assertEqual(torch.load(target, weights_only=True)["iter"], 500)
             torch.save({"iter": 1000}, source)
             archive_checkpoint(output, 500)
             self.assertEqual(torch.load(target, weights_only=True)["iter"], 500)
             newer = archive_checkpoint(output, 1000)
+            assert newer is not None
             self.assertEqual(torch.load(newer, weights_only=True)["iter"], 1000)
             self.assertFalse(list((output / "checkpoints").glob("*.tmp")))
 
     def test_training_termination_counts_ignore_unfinished_and_partition_failures(self):
-        env = LiveInsertionEnv.__new__(LiveInsertionEnv)
+        env: Any = LiveInsertionEnv.__new__(LiveInsertionEnv)
         env.device = "cpu"
         env.groups = [SimpleNamespace(shape="square", n=7, cfg=InsertionCfg())]
         env.termination_counts = {"square": torch.zeros(7, dtype=torch.int64)}
@@ -400,7 +404,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
 
         cfg = InsertionCfg(shapes=("square",), envs_per_shape=4, training=False, terminate_on_overload=True)
         with patch("insertion.evaluation.InsertionEnv", BiasedDurationEnv):
-            rows = evaluate_condition(DummyActor(), cfg, "cpu", trials_per_shape=12)
+            rows = evaluate_condition(DummyActor(), cfg, "cpu", trials_per_shape=12)  # type: ignore[arg-type]
         self.assertEqual(len(rows), 12)
         self.assertEqual(sum(r["success"] for r in rows), 6)
 
@@ -425,18 +429,19 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         self.assertFalse(torch.backends.cuda.matmul.allow_tf32)
         fake_env = SimpleNamespace(current_wedge_gate=lambda: torch.ones(4))
         alg.attach_rough_escape(fake_env, escape_loss_coef=0.1, lift_target=5.5, lift_scale=10.0)
-        count_before = int(actor.obs_normalizer.count.item())
+        norm: Any = actor.obs_normalizer
+        count_before = int(norm.count.item())
         with torch.inference_mode():
             for _ in range(4):
                 alg.act(obs)
                 alg.process_env_step(obs, torch.zeros(4), torch.zeros(4, dtype=torch.long), {})
             # 采样期间观测归一化必须冻结
-            self.assertEqual(int(actor.obs_normalizer.count.item()), count_before)
+            self.assertEqual(int(norm.count.item()), count_before)
             alg.compute_returns(obs)
         losses = alg.update()
         self.assertGreater(losses["wedge_escape"], 0)
         # 更新结束后合并整批观测归一化
-        self.assertEqual(int(actor.obs_normalizer.count.item()), count_before + 16)
+        self.assertEqual(int(norm.count.item()), count_before + 16)
         custom_runner = runner_config(128)
         custom_runner["actor"].update(rnn_num_layers=1, rnn_hidden_dim=256)
         self.assertEqual(contract(InsertionCfg(), custom_runner)["hidden_state"], [1, "batch", 256])
@@ -513,7 +518,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         curriculum.phi[shape] = [0.5, 0.5]
         successes = [True] * (curriculum.boundary_episodes - 1)
         curriculum.update({shape: successes}, {shape: (successes, successes)})
-        env = SimpleNamespace(noise_curriculum=curriculum, curriculum_pending=[], groups=[])
+        env: Any = SimpleNamespace(noise_curriculum=curriculum, curriculum_pending=[], groups=[])
         history = curriculum.state_dict()
         saved = {"infos": {"progress": {"policy_steps": 128}, "environment": asdict(cfg),
                            "noise_curriculum_state": history}}
@@ -549,6 +554,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             output = Path(directory)
             atomic_json(output / "config.json", metadata)
             runner = ContinuousRunner(InsertionEnv(cfg, "cuda:0"), config, output, metadata)
+            assert runner.env.noise_curriculum is not None
             for s in shapes:
                 runner.env.noise_curriculum.phi[s] = [0.6, 0.5]
             runner.learn(1)
@@ -556,6 +562,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             self.assertTrue(saved["optimizer_state_dict"]["state"])
             resumed = ContinuousRunner(InsertionEnv(cfg, "cuda:0"), config, output, metadata)
             resume_training(resumed, cfg, 1)
+            assert resumed.env.noise_curriculum is not None
             self.assertEqual(resumed.env.noise_curriculum.phi["triangle"], [0.6, 0.5])
             self.assertEqual(resumed.env.num_envs, 20)
             self.assertTrue(all(bool(g.wrench_bias.abs().sum()) for g in resumed.env.groups))
@@ -627,7 +634,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             self.assertEqual(config, (output / "config.json").read_bytes())
 
     def test_update_cache_released_once_per_simulation_device(self):
-        runner = ContinuousRunner.__new__(ContinuousRunner)
+        runner: Any = ContinuousRunner.__new__(ContinuousRunner)
         runner.env = SimpleNamespace(groups=[
             SimpleNamespace(device=device) for device in ("cuda:0", "cuda:0", "cuda:1")])
         with (patch("torch.cuda.device", side_effect=lambda _: nullcontext()),
@@ -658,10 +665,10 @@ class RuntimeAndDistributedTests(unittest.TestCase):
 
     def test_serial_resume_retries_interrupted_checkpoint_recovery(self):
         cfg = InsertionCfg()
-        env = SimpleNamespace(device="cpu", groups=[], noise_curriculum=None)
+        env: Any = SimpleNamespace(device="cpu", groups=[], noise_curriculum=None)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            runner = SimpleNamespace(env=env, output=output, alg=Mock(), current_learning_iteration=0)
+            runner: Any = SimpleNamespace(env=env, output=output, alg=Mock(), current_learning_iteration=0)
             saved = {"actor_state_dict": {}, "critic_state_dict": {}, "optimizer_state_dict": {},
                      "iter": 7, "infos": {"environment": asdict(cfg), "progress": {"policy_steps": 128}}}
             torch.save(saved, output / "previous.pt")

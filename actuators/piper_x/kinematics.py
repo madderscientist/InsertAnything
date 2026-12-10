@@ -3,6 +3,7 @@
 运动链与标称对角关节惯量对应 piper_x_mujoco.dynamics；decoupled_command 对应真机定型包
 piper_x_mujoco/controller.py 的 _update_inner_loop。特征分解改用可被 CUDA Graph 捕获的 Jacobi 内核。
 """
+# pyright: reportInvalidTypeForm=false, reportIndexIssue=false, reportOperatorIssue=false, reportArgumentType=false
 
 import numpy as np
 import torch

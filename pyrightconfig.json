@@ -1,0 +1,10 @@
+{
+  "typeCheckingMode": "basic",
+  "stubPath": "typings",
+  "exclude": [
+    "**/__pycache__",
+    "experiments/archive",
+    "amlt_outputs",
+    "runs"
+  ]
+}

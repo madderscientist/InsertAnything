@@ -38,7 +38,7 @@ class ActuatorView:
             mesh, rgba = geom_mesh(vendor, i), vendor.geom_rgba[i]
             self.handles.append(server.scene.add_mesh_simple(
                 f"{root.name}/{vendor.geom(i).name}", mesh.vertices, mesh.faces,
-                color=tuple(int(c*255) for c in rgba[:3])))
+                color=(int(rgba[0]*255), int(rgba[1]*255), int(rgba[2]*255))))
         self.server = server
 
     def apply(self, g: Any, ids: torch.Tensor) -> None:

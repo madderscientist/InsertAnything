@@ -1,6 +1,7 @@
 """执行器：Warp 特征分解、PiPER-X 控制器移植与嫁接模型对照厂商实现、GPU 仿真组与厂商控制循环"""
 
 import math
+from typing import Any
 import unittest
 from dataclasses import replace
 from unittest import mock
@@ -216,7 +217,7 @@ class PiperEnvironmentTests(unittest.TestCase):
             piper_tip_offset_m=(0.22, 0.22), impedance_rate_hz=200.0,
             physics_cuda_graph=True, observation_cuda_graph=True)
         cls.env = InsertionEnv(cls.cfg, "cuda:0")
-        cls.group = cls.env.groups[0]
+        cls.group: Any = cls.env.groups[0]
 
     def test_reset_places_tip_by_inverse_kinematics(self):
         group = self.group
@@ -291,7 +292,8 @@ class PiperAdmittanceTests(unittest.TestCase):
 
     def test_rotation_pulse_matches_real_robot_package(self):
         # 50 Hz 重锚实测：每步绕孔 x 加 0.5° 倾角增量，倾角与尖端漂移轨迹对照真机包 CPU 仿真（同关节构型、无摩擦无电枢）
-        env, group = self.env, self.env.groups[0]
+        env = self.env
+        group: Any = self.env.groups[0]
         reset_all(env)
         joints = group.sim.data.qpos[:][0].double().cpu().numpy()
         pos, q, _, _ = group.state()
@@ -326,7 +328,8 @@ class PiperAdmittanceTests(unittest.TestCase):
     def test_masked_reset_reinitializes_only_done_envs(self):
         # 训练用图捕获的掩码重置：只有结束的环境重新初始化导纳参考（第二次捕获、第三次重放）
         # 虚拟质量/惯量/刚度：未结束环境保留原值，结束环境按名义动力学取真机默认
-        env, group = self.env, self.env.groups[0]
+        env = self.env
+        group: Any = self.env.groups[0]
         c = group.controller
         reset_all(env)
         zero = torch.zeros(env.num_envs, 6, device="cuda:0")
@@ -363,7 +366,7 @@ class PiperAdmittanceTests(unittest.TestCase):
     def test_randomized_virtual_parameters(self):
         # 随机动力学下对数均匀：落在设定范围内、平移/转动刚度各向同性、critic 尾部与参数一致
         cfg = replace(self.cfg, training=True, dynamics="train", envs_per_shape=256)
-        group = InsertionEnv(cfg, "cuda:0").groups[0]
+        group: Any = InsertionEnv(cfg, "cuda:0").groups[0]
         group.difficulty = 1.
         group.reset(group.everyone)
         c = group.controller
@@ -392,7 +395,7 @@ class PurePiperSixSpringTests(unittest.TestCase):
             "physics_cuda_graph": True, "observation_cuda_graph": True})
         env = InsertionEnv(cfg, "cuda:0")
         reset_all(env)
-        g = env.groups[0]
+        g: Any = env.groups[0]
         c = g.admittance
         self.assertIsNotNone(c)
         torch.testing.assert_close(c.mass, torch.full_like(c.mass, ADMITTANCE_MASS_KG), rtol=1e-6, atol=0)
@@ -428,7 +431,7 @@ class PurePiperSixSpringTests(unittest.TestCase):
 
         # 随机动力学范围：物理轻刚体 + 导纳虚拟 M/I/K 与真机一致
         rand_cfg = replace(cfg, training=True, dynamics="train", envs_per_shape=256)
-        g2 = InsertionEnv(rand_cfg, "cuda:0").groups[0]
+        g2: Any = InsertionEnv(rand_cfg, "cuda:0").groups[0]
         g2.difficulty = 1.0
         g2.reset(g2.everyone)
         c2 = g2.admittance
@@ -455,7 +458,7 @@ class PurePiperSixSpringTests(unittest.TestCase):
             "physics_cuda_graph": True, "observation_cuda_graph": True})
         env = InsertionEnv(cfg, "cuda:0")
         reset_all(env)
-        g = env.groups[0]
+        g: Any = env.groups[0]
         # real 模式取一半静摩擦、一半孔壁摩擦、一半传感器死区与滞回
         torch.testing.assert_close(g.stiction[:, :3], torch.full((g.n, 3), 2.0, device="cuda:0"))
         torch.testing.assert_close(g.wall_friction, torch.full((g.n,), 5.0, device="cuda:0"))
@@ -527,7 +530,7 @@ class PurePiperSixSpringTests(unittest.TestCase):
                         "physics_cuda_graph": True, "observation_cuda_graph": True,
                     })
                 denv = InsertionEnv(dcfg, "cuda:0")
-                dg = denv.groups[0]
+                dg: Any = denv.groups[0]
                 dg.difficulty = 1.0
                 dg.noise_scale = 1.0
                 dg.reset(dg.everyone)

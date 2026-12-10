@@ -2,6 +2,7 @@
 
 torch.linalg.eigh 会主机同步、不可捕获，故用循环 Jacobi 内核替代。
 """
+# pyright: reportInvalidTypeForm=false, reportIndexIssue=false, reportArgumentType=false
 
 import torch
 import warp as wp

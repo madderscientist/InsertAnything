@@ -133,6 +133,7 @@ class LiveInsertionEnv(InsertionEnv):
         target_dones.copy_(dones)
         for key in fields:
             target_terminal[key].copy_(terminal[key])
+        assert self.termination_graph is not None
         self.termination_graph.replay()
 
     def record_terminations(self, dones: torch.Tensor, terminal: dict) -> None:
@@ -190,6 +191,7 @@ class LiveInsertionEnv(InsertionEnv):
 
 class ContinuousRunner(OnPolicyRunner):
     env: InsertionEnv
+    logger: GroupedLogger
 
     def __init__(self, env: InsertionEnv, config: dict, output: Path, metadata: dict):
         config = prepare_runner_config(config)

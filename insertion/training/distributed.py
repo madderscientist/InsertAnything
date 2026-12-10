@@ -54,6 +54,10 @@ def gather_batch(value: torch.Tensor) -> torch.Tensor:
 
 
 class SharedNormalization:
+    obs_normalization: bool
+    obs_normalizer: torch.nn.Module
+    obs_groups: list[str]
+
     def update_normalization(self, obs: TensorDict) -> None:
         if self.obs_normalization:
             if not isinstance(self.obs_normalizer, EmpiricalNormalization):

@@ -15,6 +15,7 @@ PLANT_FEATURES = 38
 class Actuator:
     # 阻抗内环零阶保持相位是否逐回合随机（整臂执行器按组固定相位，以便 CUDA Graph 静态调度）
     per_env_zoh_phase = True
+    k: torch.Tensor
 
     def init_actuator(self) -> None:
         raise NotImplementedError

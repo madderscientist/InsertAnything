@@ -1,4 +1,5 @@
 """Privileged maximum collision-surface height over each spatial memory cell."""
+# pyright: reportInvalidTypeForm=false, reportIndexIssue=false, reportOperatorIssue=false, reportCallIssue=false, reportArgumentType=false, reportGeneralTypeIssues=false, reportAssignmentType=false
 
 import mujoco
 import torch

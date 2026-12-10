@@ -109,10 +109,13 @@ def build_piper_wrench_mjcf(
             i_orig = iner.find('origin')
             ixyz = _parse_floats(i_orig.attrib.get('xyz') if i_orig is not None else None, (0.0, 0.0, 0.0))
             irpy = _parse_floats(i_orig.attrib.get('rpy') if i_orig is not None else None, (0.0, 0.0, 0.0))
-            base_m = float(iner.find('mass').attrib['value'])
+            mass_el = iner.find('mass')
+            inertia_el = iner.find('inertia')
+            assert mass_el is not None and inertia_el is not None
+            base_m = float(mass_el.attrib['value'])
             total_m = base_m + float(extra_mass)
             scale = total_m / base_m if base_m > 0.0 else 1.0
-            scaled_attr = {k: str(float(v) * scale) for k, v in iner.find('inertia').attrib.items()}
+            scaled_attr = {k: str(float(v) * scale) for k, v in inertia_el.attrib.items()}
             ET.SubElement(
                 body_el, 'inertial',
                 pos=' '.join(f'{v:.10g}' for v in ixyz),
@@ -147,7 +150,9 @@ def build_piper_wrench_mjcf(
         for j_el in children_by_parent.get(parent_link, []):
             j_name = j_el.attrib['name']
             j_type = j_el.attrib['type']
-            child_link = j_el.find('child').attrib['link']
+            child_el = j_el.find('child')
+            assert child_el is not None
+            child_link = child_el.attrib['link']
             orig = j_el.find('origin')
             xyz = _parse_floats(orig.attrib.get('xyz') if orig is not None else None, (0.0, 0.0, 0.0))
             rpy = _parse_floats(orig.attrib.get('rpy') if orig is not None else None, (0.0, 0.0, 0.0))
@@ -183,7 +188,7 @@ def build_piper_wrench_mjcf(
                             j_attrs['armature'] = f'{cfg.joint_armature[j_idx]:.6g}'
                     else:
                         j_attrs['damping'] = '20.0'
-                ET.SubElement(child_body, 'joint', **j_attrs)
+                ET.SubElement(child_body, 'joint', attrib=j_attrs)
 
             if child_link == 'wrench_sensor':
                 ET.SubElement(

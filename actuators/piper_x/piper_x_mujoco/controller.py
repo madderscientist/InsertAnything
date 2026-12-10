@@ -634,7 +634,7 @@ class PiperCartesianMitController:
     def reset(
         self,
         data: mujoco.MjData,
-        q_init: Sequence[float] | None = None,
+        q_init: Sequence[float] | np.ndarray | None = None,
         gripper_width_m: float | None = None,
     ) -> None:
         """Reset controller state, CAN delay buffer, and optionally joint configuration."""
@@ -670,7 +670,7 @@ class PiperCartesianMitController:
     def set_joints(
         self,
         data: mujoco.MjData,
-        q6: Sequence[float],
+        q6: Sequence[float] | np.ndarray,
         gripper_width_m: float = 0.0,
     ) -> None:
         data.qpos[self.qpos_adr] = np.asarray(q6, dtype=np.float64).reshape(6)

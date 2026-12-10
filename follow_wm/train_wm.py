@@ -244,7 +244,7 @@ class Trainer:
         return (torch.exp(-position) + self.args.rotation_weight * torch.exp(-rotation)
                 - self.args.far_pos_slope * pos_m - self.args.far_rot_slope * rot_rad
                 - self.args.quadratic_weight * (position**2 + rotation**2)
-                - cfg.free_air_action_change_cost_per_second * change)
+                - float(cfg.free_air_action_change_cost_per_second or 0.0) * change)
 
     def imagine(self) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """从当前仿真状态出发经世界模型想象 H 步；观测与 follow 环境同构（位置噪声与延迟、姿态与力噪声）"""

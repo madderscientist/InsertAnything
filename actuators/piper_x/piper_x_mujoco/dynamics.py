@@ -131,8 +131,11 @@ def _arm_chain() -> _ArmChain:
         assert iner is not None
         i_orig = iner.find('origin')
         l_com[i] = [float(v) for v in i_orig.attrib.get('xyz', '0 0 0').split()] if i_orig is not None else 0.0
-        l_mass[i] = float(iner.find('mass').attrib['value'])
-        im = iner.find('inertia').attrib
+        mass_el = iner.find('mass')
+        inertia_el = iner.find('inertia')
+        assert mass_el is not None and inertia_el is not None
+        l_mass[i] = float(mass_el.attrib['value'])
+        im = inertia_el.attrib
         ixx, ixy, ixz = float(im['ixx']), float(im['ixy']), float(im['ixz'])
         iyy, iyz, izz = float(im['iyy']), float(im['iyz']), float(im['izz'])
         l_iner[i] = [[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]]
@@ -228,7 +231,7 @@ def mat_to_quat(rot: np.ndarray) -> np.ndarray:
     return canonical_quat(q)
 
 
-def _fast_fk(q: Sequence[float] | np.ndarray, tool_offset_link6: Sequence[float]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _fast_fk(q: Sequence[float] | np.ndarray, tool_offset_link6: Sequence[float] | np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     chain = _arm_chain()
     q_arr = np.asarray(q, dtype=np.float64).reshape(6)
     origins = np.zeros((6, 3), dtype=np.float64)

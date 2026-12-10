@@ -149,9 +149,9 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         resume_training(runner, cfg, attempt)
         max_lr = float(metadata.get("max_lr", 5.0e-5))
         runner.alg.learning_rate = min(max_lr, max(1.5e-5, float(runner.alg.learning_rate)))
+        assert isinstance(runner.alg, RoughStagePPO)
         runner.alg.apply_adaptive_rate()
-        if isinstance(runner.alg, RoughStagePPO):
-            runner.alg.update_count = int(runner.current_learning_iteration)
+        runner.alg.update_count = int(runner.current_learning_iteration)
     else:
         bootstrap_path = output / "bootstrap_source.pt"
         if not bootstrap_path.is_file():
@@ -161,12 +161,14 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         max_lr = float(metadata.get("max_lr", 5.0e-5))
         target_lr = min(max_lr, max(1.5e-5, float(metadata["runner"]["algorithm"]["learning_rate"])))
         runner.alg.learning_rate = target_lr
+        assert isinstance(runner.alg, RoughStagePPO)
         runner.alg.apply_adaptive_rate()
         old_std_range = source_saved["infos"]["runner"]["actor"]["distribution_cfg"]["std_range"]
         new_std_range = metadata["runner"]["actor"]["distribution_cfg"]["std_range"]
         init_std = float(metadata["runner"]["actor"]["distribution_cfg"].get("init_std", 0.40))
         if float(old_std_range[1]) <= 0.25 and tuple(old_std_range) != tuple(new_std_range):
             head = runner.alg._raw_actor.mlp[-2]
+            assert isinstance(head, torch.nn.Linear)
             with torch.no_grad():
                 head.weight[6:].zero_()
                 head.bias[6:].fill_(math.log(init_std))

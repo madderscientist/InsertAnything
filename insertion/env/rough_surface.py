@@ -1,6 +1,7 @@
 """孔口外凹凸表面：多频随机高度场驱动的微砖块位姿"""
 
 import math
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -8,8 +9,20 @@ from ..geometry import rough_surface_tiles
 from ..transforms import (quat_mul, rotate,
                          rotvec_quat)
 
+if TYPE_CHECKING:
+    from simulation.group import SimulationGroup as _HostBase
+else:
+    _HostBase = object
 
-class RoughSurface:
+
+class RoughSurface(_HostBase):
+    if TYPE_CHECKING:
+        shape_params: torch.Tensor
+        geo: Any
+        geom_base_pos: torch.Tensor
+        opening_radius: torch.Tensor
+        surface_max_height: torch.Tensor
+
     def _init_rough_surface(self) -> None:
         tiles = rough_surface_tiles(self.geometry)
         if not tiles:

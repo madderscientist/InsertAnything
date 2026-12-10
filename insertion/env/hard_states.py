@@ -1,12 +1,31 @@
 """困难状态池：记录持续接触未完成的真实尖端位姿，并按概率从中重置"""
 
+from typing import TYPE_CHECKING, Any
+
 import torch
 
 from ..transforms import tip_pose
 from .constants import CONTACT_THRESHOLD_N
 
+if TYPE_CHECKING:
+    from simulation.group import SimulationGroup as _HostBase
+else:
+    _HostBase = object
 
-class HardStartPool:
+
+class HardStartPool(_HostBase):
+    if TYPE_CHECKING:
+        shape_params: torch.Tensor
+        geo: Any
+        rim_height: torch.Tensor
+        rim_width: torch.Tensor
+        surface_max_height: torch.Tensor
+        adr: bool
+        episode_boundary: torch.Tensor
+        initial_minimum_tip_height: Any
+        apply_shape: Any
+        apply_geom_pos: Any
+
     def _init_hard_states(self, capacity: int = 4096) -> None:
         self.hard_capacity = capacity
         self.hard_pos = torch.zeros(capacity, 3, device=self.device)

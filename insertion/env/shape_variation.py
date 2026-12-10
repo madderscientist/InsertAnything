@@ -1,11 +1,31 @@
 """孔形参数与围框随机化：逐环境改写盒体尺寸与几何位置"""
 
+from typing import TYPE_CHECKING, Any
+
 import torch
 
 from ..shapes.base import PARKED_OFFSET_M
 
+if TYPE_CHECKING:
+    from simulation.group import SimulationGroup as _HostBase
+else:
+    _HostBase = object
 
-class ShapeVariation:
+
+class ShapeVariation(_HostBase):
+    if TYPE_CHECKING:
+        shape_params: torch.Tensor
+        rim_height: torch.Tensor
+        rim_width: torch.Tensor
+        opening_radius: torch.Tensor
+        default_geom_pos: torch.Tensor
+        peg_geom_ids: list[int]
+        clearance: float
+        clearance_floor: float
+        clearance_max: float
+        adr: bool
+        geo: Any
+
     def _init_shape(self) -> None:
         self.geo = self.geometry.definition.prepare(self.geometry, self.device)
         names = [self.model.geom(i).name for i in range(self.model.ngeom)]

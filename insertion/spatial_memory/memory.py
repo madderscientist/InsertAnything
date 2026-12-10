@@ -88,12 +88,14 @@ class SpatialMemory(nn.Module):
         self.height = nn.Linear(CHANNELS, 1, bias=False)
         nn.init.normal_(self.height.weight, std=0.02)
         # 运行时缓冲按环境数分配。检查点只保存网络，恢复时进入新回合。
-        self.grid = None
-        self.coarse = None
-        self.patch_prediction = self.patch_valid = None
+        self.grid: torch.Tensor | None = None
+        self.coarse: torch.Tensor | None = None
+        self.patch_prediction: torch.Tensor | None = None
+        self.patch_valid: torch.Tensor | None = None
 
     @property
-    def flat_grid(self):
+    def flat_grid(self) -> torch.Tensor:
+        assert self.grid is not None
         return self.grid.permute(0, 2, 3, 1).flatten(1, 2)
 
     def initialize(self, like: torch.Tensor) -> None:
@@ -104,7 +106,7 @@ class SpatialMemory(nn.Module):
     def reset(self, dones=None) -> None:
         if dones is None:
             self.grid = self.coarse = None
-        elif self.grid is not None:
+        elif self.grid is not None and self.coarse is not None:
             ids = dones.reshape(-1).bool().nonzero().flatten()
             self.grid.index_fill_(0, ids, 0.)
             self.coarse.index_fill_(0, ids, 0.)
@@ -118,6 +120,7 @@ class SpatialMemory(nn.Module):
         candidate = torch.cat((candidate.tanh(), written), -1)
         if replay is None:
             self.initialize(tip_xy)
+            assert self.coarse is not None
             env = torch.arange(tip_xy.shape[0], device=tip_xy.device)[:, None]
             flat = self.flat_grid
             before = flat[env, cells]
@@ -154,15 +157,18 @@ class SpatialMemory(nn.Module):
     @torch.no_grad()
     def decoded_surface(self, index: int):
         """返回一个环境的预测高度（米）和已写格掩码，供回放显示。"""
+        assert self.grid is not None
         grid = self.grid[index].permute(1, 2, 0)
         return self.height(grid).squeeze(-1) * HEIGHT_UNIT_M, grid[..., -1] > 0.5
 
     def height_loss(self, target_m, mask=None, divisor=None):
         # 图外没有监督。零有效格也返回可微的零损失。
+        assert self.patch_valid is not None and self.patch_prediction is not None
         valid = self.patch_valid
         error = self.patch_prediction - target_m / HEIGHT_UNIT_M
         cost = torch.nn.functional.smooth_l1_loss(error, torch.zeros_like(error), reduction="none", beta=0.1)
         if mask is not None:
+            assert divisor is not None
             count = valid.sum(-1).clamp_min(1)
             loss = torch.where(mask, (cost * valid).sum(-1) / count, 0.).sum() / divisor
             mae = torch.where(mask, (error.detach().abs() * valid).sum(-1) / count, 0.).sum() / divisor
@@ -173,6 +179,8 @@ class SpatialMemory(nn.Module):
 
 class ExportSpatialMemory(nn.Module):
     """部署版空间记忆：显式输入/输出 (B, GRID, GRID, CHANNELS) 网格状态，不含训练期高度解码头。"""
+
+    patch_offsets: torch.Tensor
 
     def __init__(self, source: SpatialMemory) -> None:
         super().__init__()

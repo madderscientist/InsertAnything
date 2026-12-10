@@ -199,7 +199,7 @@ class GeometryAndTransformTests(unittest.TestCase):
                 data.qpos[3:] = [1, 0, 0, 0]
                 mj_forward(model, data)
                 self.assertEqual(data.ncon, 0)
-        for bad in (
+        bad_cases: tuple[dict[str, Any], ...] = (
             {"enable_timeout": "no"},
             {"rough_surface": 1},
             {"rough_max_amplitude_m": -0.001},
@@ -211,7 +211,8 @@ class GeometryAndTransformTests(unittest.TestCase):
             {"grasp_z_error": -0.001},
             {"hole_depth_m": 0.040},
             {"align_goal_z_to_observation": "yes"},
-        ):
+        )
+        for bad in bad_cases:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 InsertionCfg(**bad)
 

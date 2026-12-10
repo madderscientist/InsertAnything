@@ -123,7 +123,7 @@ def run_env_interactive(args: argparse.Namespace) -> None:
     reload_requested = [False]
 
     @btn_reload.on_click
-    def _(_) -> None:
+    def _on_reload(_) -> None:
         reload_requested[0] = True
         session.request("new")
 
@@ -226,6 +226,7 @@ def run_env_interactive(args: argparse.Namespace) -> None:
             g.finish_reset()
         actor.reset()
         frame = grab(g)
+        assert scene is not None
         scene.rebuild(frame)
         view.update(g)
         episode.clear()
@@ -236,6 +237,7 @@ def run_env_interactive(args: argparse.Namespace) -> None:
         env = live["env"]
         g = env.groups[0]
         sampled = actor(live["obs"], stochastic_output=True)
+        assert actor.distribution is not None
         action = sampled if gui_stochastic.value else actor.distribution.mean.clone()
         episode["action"] = action[0].tolist()
         live["obs"], _, dones, info = env.step(action)

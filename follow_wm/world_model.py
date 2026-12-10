@@ -125,6 +125,10 @@ def mlp(sizes: tuple[int, ...]) -> nn.Sequential:
 class Normalizer(nn.Module):
     """滑动均值方差归一化，统计只在显式 update 时改变；经其传梯度的输入不可截断（截断处梯度为 0）"""
 
+    mean: torch.Tensor
+    var: torch.Tensor
+    count: torch.Tensor
+
     def __init__(self, dim: int, momentum: float = 0.01, clip: float | None = 10.0):
         super().__init__()
         self.momentum, self.clip = momentum, clip
@@ -148,6 +152,9 @@ class Normalizer(nn.Module):
 
 
 class WorldModel(nn.Module):
+    output_scale: torch.Tensor
+    error_scale: torch.Tensor
+
     def __init__(self, hidden: int = 512, layers: int = 3, input_dim: int = INPUT_DIM, base_pose: bool = False):
         super().__init__()
         self.base_pose = base_pose
@@ -281,8 +288,8 @@ class RecurrentActor(nn.Module):
 
     def forward(self, obs: torch.Tensor, hidden: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.norm(self.inputs(obs))
-        memory, hidden = self.rnn(x[None, :, :self.memory_dims], hidden)
-        return self.net(torch.cat((memory[0], x), -1)), hidden
+        memory, next_hidden = self.rnn(x[None, :, :self.memory_dims], hidden)
+        return self.net(torch.cat((memory[0], x), -1)), next_hidden
 
 
 class Critic(nn.Module):

@@ -8,6 +8,7 @@
 
 import math
 from dataclasses import asdict
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 from rsl_rl.env import VecEnv
@@ -66,6 +67,12 @@ def follow_contract() -> dict:
 
 
 class FollowGroup(SimulationGroup):
+    if TYPE_CHECKING:
+        controller_tip: Callable[[torch.Tensor], torch.Tensor]
+        fast_kinematics: Any
+        base_p: torch.Tensor
+        base_r: torch.Tensor
+
     def __init__(self, shape: str, cfg: InsertionCfg, trajectory: TrajectoryCfg, device: str):
         if (not trajectory.joint_space and trajectory.initial_gap_max_m == 0
                 and trajectory.z_min_m - trajectory.failure_position_m < 0.01 * cfg.scale):
@@ -94,7 +101,8 @@ class FollowGroup(SimulationGroup):
         cfg = self.cfg
         self.geometry = geometry(self.shape, cfg.clearance, cfg.scale, cfg.circle_sides,
                                  cfg.plate_outer_radius_m, hole_depth_m=cfg.hole_depth_m)
-        self.create_simulation(*self.geometry.definition.contact_limits(False), ())
+        ncon, nj = self.geometry.definition.contact_limits(False)
+        self.create_simulation(ncon, nj, ())
 
     def reset_masked(self, done: torch.Tensor) -> None:
         if self.trajectory.joint_space:
@@ -153,7 +161,7 @@ class FollowGroup(SimulationGroup):
                 q_goal[ids] = start_q
             self.reset_actuator_state(ids, nominal_tip, start_q)
         else:
-            start_p, start_q = random_pose(self.trajectory, (n,), self.generator, self.device)
+            start_p, start_q = random_pose(self.trajectory, (n,), self.generator, torch.device(self.device))
             p, q = sample_trajectory(self.trajectory, start_p, start_q, self.reference_p.shape[1], self.generator)
             if self.trajectory.static_target_prob > 0:
                 static = self.uniform(n, 1, 0., 1.)[:, 0] < self.trajectory.static_target_prob

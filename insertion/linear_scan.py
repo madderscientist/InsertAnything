@@ -43,7 +43,7 @@ class LinearScan(torch.autograd.Function):
         a, b, h0 = a.contiguous(), b.contiguous(), h0.contiguous()
         out = torch.empty_like(b)
         size = h0.numel()
-        _forward[(triton.cdiv(size, BLOCK),)](a, b, h0, out, a.shape[0], size, BLOCK=BLOCK)
+        _forward[(triton.cdiv(size, BLOCK),)](a, b, h0, out, a.shape[0], size, BLOCK=BLOCK)  # type: ignore[arg-type]
         ctx.save_for_backward(a, out, h0)
         return out
 
@@ -53,5 +53,5 @@ class LinearScan(torch.autograd.Function):
         grad_a, grad_b, grad_h0 = torch.empty_like(a), torch.empty_like(a), torch.empty_like(h0)
         size = h0.numel()
         _backward[(triton.cdiv(size, BLOCK),)](a, out, h0, grad.contiguous(), grad_a, grad_b, grad_h0,
-                                                a.shape[0], size, BLOCK=BLOCK)
+                                                a.shape[0], size, BLOCK=BLOCK)  # type: ignore[arg-type]
         return grad_a, grad_b, grad_h0
