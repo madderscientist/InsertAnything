@@ -1,9 +1,8 @@
-"""奖励函数、孔间隙课程与批量 GPU 物理环境测试"""
+"""奖励函数、ADR 课程与批量 GPU 物理环境测试"""
 
 import math
-from dataclasses import asdict, replace
+from dataclasses import replace
 from itertools import product
-from typing import Any
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -11,25 +10,55 @@ from unittest.mock import patch
 import mujoco
 import torch
 
-from insertion import (InsertionCfg, InsertionEnv, PPO_DISCOUNT,
-                       SuccessNoiseCurriculum, TRAIN_SHAPES, bounded_stiffness_step,
-                       completion_cost_terms, geometry, quat_rotvec, tip_pose)
-from insertion.config import REAL2SIM_VALUES
-from insertion.curriculum import adaptive_environment_counts
-from insertion.transforms import quat_inv, rotate, rotvec_quat
-from insertion.env import PlantGroup, lowpass_velocity, play_hysteresis_step
-from real2sim.evaluate_real2sim import sign_flips, velocity_reversals
-from real2sim.train_real2sim import real2sim_config
+from insertion.config import InsertionCfg, PPO_DISCOUNT, TRAIN_SHAPES
+from insertion.curriculum import ADRCurriculum, adaptive_environment_counts
+from insertion.env import (
+    PlantGroup,
+    InsertionEnv,
+    action_costs,
+    completion_cost_terms,
+    play_hysteresis_step,
+    wrench_deadzone,
+)
+from insertion.geometry import geometry
+from insertion.shapes.base import PreparedGeometry
+from insertion.transforms import quat_inv, quat_rotvec, rotate, rotvec_quat, tip_pose
+from actuators.six_spring import SixSpring
 
 
 class RewardAndCurriculumUnitTests(unittest.TestCase):
+    def test_partial_reset_preserves_each_active_worlds_delayed_targets(self):
+        group = PlantGroup.__new__(PlantGroup)
+        group.n = 3
+        group.everyone = torch.arange(3)
+        group.reset_request = torch.tensor([False, True, False])
+        group.expanded_fields = ()
+        data = SimpleNamespace(**{name: torch.zeros(3, 1)
+                                  for name in ("qpos", "qvel", "xfrc_applied")})
+        group.sim = SimpleNamespace(data=data)
+        group.targets_p = torch.arange(27).view(3, 3, 3).clone()
+        group.targets_q = torch.arange(36).view(3, 3, 4).clone()
+        old_history = [group.targets_p.clone(), group.targets_q.clone()]
+
+        def reset_state(ids, mask):
+            group.targets_p[:, ids] = -1
+            group.targets_q[:, ids] = -1
+
+        group.reset_state = reset_state
+        group.finish_reset = lambda capturing: None
+        group.masked_reset(capturing=True)
+        for current, original in zip((group.targets_p, group.targets_q), old_history):
+            original[:, 1] = -1
+            torch.testing.assert_close(current, original)
+
     def test_curriculum_waits_for_full_cohort_including_slow_failures(self):
-        curriculum = SuccessNoiseCurriculum(("square",))
+        curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
         env = SimpleNamespace(
             noise_curriculum=curriculum, curriculum_pending=[], groups=[],
-            curriculum_cohort=None, curriculum_cohort_seen=None)
-        batch = torch.zeros(1000, 4)
+            curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
+        batch = torch.zeros(1000, 5)
         batch[:, 3] = 1
+        batch[:, 4] = 1
         batch[:799, 1:3] = 1
         env.curriculum_pending.append(batch.clone())
         InsertionEnv.advance_noise_curriculum(env)
@@ -44,13 +73,133 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         InsertionEnv.advance_noise_curriculum(env)
         self.assertEqual(len(curriculum.windows["square"]), 1000)
         self.assertEqual(sum(curriculum.windows["square"]), 799)
-        self.assertEqual(curriculum.level, 0)
+        self.assertEqual(curriculum.phi["square"][0], 0.0)
         self.assertFalse(env.curriculum_cohort_seen.any())
         batch[:, 1:3] = 1
+        # 跨越队列起点的回合不计入，下一批才是队列开始后的完整回合
         env.curriculum_pending.append(batch.clone())
         InsertionEnv.advance_noise_curriculum(env)
-        self.assertEqual(curriculum.level, 1)
-        self.assertEqual(len(curriculum.windows["square"]), 0)
+        self.assertEqual(curriculum.phi["square"][0], 0.0)
+        env.curriculum_pending.append(batch.clone())
+        InsertionEnv.advance_noise_curriculum(env)
+        self.assertAlmostEqual(curriculum.phi["square"][0], 0.05)
+
+    def test_checkpoint_can_flush_curriculum_collected_in_inference_mode(self):
+        curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
+        env = SimpleNamespace(
+            noise_curriculum=curriculum, curriculum_pending=[], groups=[],
+            curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
+        with torch.inference_mode():
+            env.curriculum_pending.append(torch.tensor([[0, 1, 1, 1, 1], [0, 0, 0, 1, 1]]))
+            InsertionEnv.advance_noise_curriculum(env)
+            env.curriculum_pending.append(torch.tensor([[0, 0, 0, 1, 1], [0, 4, 0, 1, 1]]))
+        logs = InsertionEnv.advance_noise_curriculum(env)
+        self.assertEqual(list(curriculum.windows["square"]), [True, False])
+        self.assertEqual(float(logs["curriculum/boundary_success/noise/square"]), 0.5)
+
+    def test_adr_cohort_logs_boundary_success_per_dimension(self):
+        env = SimpleNamespace(
+            noise_curriculum=ADRCurriculum(("square",), 0.002, 0.0001), curriculum_pending=[], groups=[],
+            curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
+        batch = torch.zeros(1000, 5)
+        batch[:, 1] = batch[:, 3] = 1
+        batch[:100, 4], batch[100:200, 4] = 1, 2
+        batch[:70, 2] = batch[100:150, 2] = 1
+        env.curriculum_pending.append(batch)
+        logs = InsertionEnv.advance_noise_curriculum(env)
+        self.assertAlmostEqual(float(logs["curriculum/boundary_success/noise/square"]), 0.7)
+        self.assertAlmostEqual(float(logs["curriculum/boundary_success/clearance/square"]), 0.5)
+        # 成功率窗口含边界回合
+        self.assertAlmostEqual(float(logs["curriculum/success/square"]), 0.12)
+
+        # ADR 变更日志只播报发生变化的形状与维度区间
+        curriculum = ADRCurriculum(("square", "triangle"), 0.002, 0.0001)
+        env2 = SimpleNamespace(
+            noise_curriculum=curriculum, curriculum_pending=[], groups=[],
+            curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
+        batch2 = torch.zeros(400, 5)
+        batch2[:, 1] = batch2[:, 3] = 1
+        batch2[:200, 0], batch2[200:, 0] = 0, 1
+        batch2[:200, 4], batch2[:200, 2] = 2, 1  # square clearance passes -> changes
+        batch2[200:, 4], batch2[200:340, 2] = 2, 1  # triangle clearance 0.70 -> unchanged
+        env2.curriculum_pending.append(batch2)
+        with self.assertLogs(level="INFO") as captured:
+            InsertionEnv.advance_noise_curriculum(env2)
+        msg = "\n".join(captured.output)
+        self.assertIn("square.clearance_mm [2.000, 2.000]->[1.722, 2.000]", msg)
+        self.assertNotIn("triangle", msg)
+        self.assertNotIn("square.difficulty", msg)
+
+    def test_hard_start_logs_omitted_without_terminations_to_avoid_zero_dilution(self):
+        cfg = InsertionCfg(shapes=("triangle",), envs_per_shape=4, shape_randomization=True,
+                           training=True, noise_curriculum=True, noise_curriculum_mode="adr",
+                           clearance_curriculum=True)
+        group = PlantGroup.__new__(PlantGroup)
+        group.cfg, group.shape, group.device, group.n = cfg, "triangle", "cpu", 4
+        group.clearance = cfg.clearance
+        group.length = torch.zeros(4, dtype=torch.long)
+        group.episode_noise_scale = torch.zeros(4)
+        group.episode_boundary = torch.tensor([0, 1, 2, 1], dtype=torch.long)
+        group.shape_params = torch.full((4, 4), 0.002)
+        group.reset_masked = lambda done: None
+        env = InsertionEnv.__new__(InsertionEnv)
+        env.groups, env.device, env.num_envs = [group], "cpu", 4
+        env.policy_steps = env.total_transitions = 0
+        env.curriculum_rollout_steps, env.curriculum_distributed = 128, False
+        env.curriculum_pending = []
+        env.curriculum_cohort = env.curriculum_cohort_seen = env.curriculum_cohort_armed = None
+        env.curriculum_shape_ids = torch.zeros(4, dtype=torch.long)
+        env.episode_length_buf = torch.zeros(4, dtype=torch.long)
+        env.noise_curriculum = ADRCurriculum(cfg.shapes, 0.002, 0.0001)
+        env.concurrent_groups = lambda work, inputs: [work(group, inputs[0])]
+        env.get_observations = lambda: None
+        info_none = {"reason": torch.zeros(4, dtype=torch.long), "time_outs": torch.zeros(4, dtype=torch.bool),
+                     "hard_start": torch.zeros(4, dtype=torch.bool), "simulation_failure": torch.zeros(4, dtype=torch.bool)}
+        env.launch_groups = lambda chunks: [(torch.zeros(4), torch.zeros(4, dtype=torch.bool), info_none,
+                                             torch.zeros(4, dtype=torch.bool), {})]
+        _, _, _, extras_none = env.step(torch.zeros(4, 6))
+        self.assertNotIn("episode/hard_start_fraction", extras_none["log"])
+        self.assertNotIn("episode/hard_start_success", extras_none["log"])
+
+        info_done = {"reason": torch.tensor([1, 1, 1, 4]), "time_outs": torch.tensor([False, False, False, True]),
+                     "hard_start": torch.tensor([True, True, False, False]),
+                     "simulation_failure": torch.zeros(4, dtype=torch.bool)}
+        env.launch_groups = lambda chunks: [(torch.zeros(4), torch.ones(4, dtype=torch.bool), info_done,
+                                             torch.zeros(4, dtype=torch.bool), {})]
+        _, _, _, extras_done = env.step(torch.zeros(4, 6))
+        self.assertAlmostEqual(float(extras_done["log"]["episode/hard_start_fraction"]), 0.5)
+        self.assertAlmostEqual(float(extras_done["log"]["episode/hard_start_success"]), 1.0)
+
+    def test_curriculum_counts_first_episodes_and_excludes_later_in_progress_episodes(self):
+        curriculum = ADRCurriculum(("square",), 0.002, 0.0001)
+        env = SimpleNamespace(
+            noise_curriculum=curriculum, curriculum_pending=[], groups=[],
+            curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
+
+        def step(done, success):
+            batch = torch.zeros(1000, 5)
+            batch[:, 3] = 1
+            batch[:, 4] = 1
+            batch[done, 1] = 1
+            batch[done & success, 2] = 1
+            env.curriculum_pending.append(batch)
+            InsertionEnv.advance_noise_curriculum(env)
+
+        everyone = torch.ones(1000, dtype=torch.bool)
+        nobody = torch.zeros(1000, dtype=torch.bool)
+        fast = torch.arange(1000) < 700
+        step(fast, nobody)
+        step(~fast, everyone)
+        self.assertEqual(len(curriculum.windows["square"]), 1000)
+        self.assertEqual(sum(curriculum.windows["square"]), 300)
+        self.assertFalse(env.curriculum_cohort_seen.any())
+        # 下一队列开始时正在进行的回合要先结束一次。
+        step(everyone, everyone)
+        self.assertEqual(curriculum.phi["square"][0], 0.0)
+        step(fast, everyone)
+        self.assertEqual(curriculum.phi["square"][0], 0.0)
+        step(~fast, everyone)
+        self.assertAlmostEqual(curriculum.phi["square"][0], 0.05)
 
     def test_depth_success_hold_reset_and_safety(self):
         cfg = InsertionCfg(success_opening_required=False)
@@ -89,6 +238,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             self.assertTrue(done.item())
             self.assertEqual(info["reason"].item(), reason)
             self.assertEqual(group.last_reward_terms["completion_bonus"].item(), 0)
+            self.assertEqual(group.last_reward_terms["overload_penalty"].item(), 0)
             getattr(group, field).zero_()
         # 默认训练模式超载不终止，仅重置成功保持计数
         group.cfg = cfg
@@ -100,6 +250,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             self.assertEqual(group.hold.item(), 0)
             self.assertEqual(info["reason"].item(), 0)
             self.assertEqual(group.last_reward_terms["completion_bonus"].item(), 0)
+            self.assertEqual(group.last_reward_terms["overload_penalty"].item(), -cfg.overload_penalty)
             getattr(group, field).zero_()
         group.cfg = replace(cfg, training=False, terminate_on_overload=False)
         group.peak_force.fill_(100)
@@ -163,8 +314,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
                        {"wall_friction_force": -1.}, {"action_cost_cap": 0.},
                        {"initial_z_min": 0.}, {"initial_z_min": 0.06},
                        {"initial_z_max": float("nan")}, {"initial_z_max": 0.07},
-                       {"mass_min_kg": 2.0}, {"stiction_force_z": -1.0},
-                       {"target_lowpass_translation_rad_s": 0.0}):
+                       {"mass_min_kg": 2.0}, {"stiction_force_z": -1.0}):
             with self.assertRaises(ValueError):
                 InsertionCfg(**kwargs)
         old = InsertionCfg.from_checkpoint({"envs_per_shape": 512})
@@ -180,14 +330,8 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         self.assertEqual(old.environment_counts, (512,) * 5)
         self.assertEqual((old.initial_z_min, old.initial_z_max), (0.004, 0.02))
         self.assertEqual((old.workspace_z_max_m, old.action_change_cost_per_second), (0.03, 0.05))
-        self.assertEqual((old.target_lowpass, old.stiction_force_z, old.stiction_moment_xy), (False, None, None))
+        self.assertEqual((old.stiction_force_z, old.stiction_moment_xy), (None, None))
         self.assertEqual((old.mass_min_kg, old.damping_ratio_min, old.down_mass_max_kg), (0.7, 0.8, 0.4))
-        self.assertEqual((old.rotation_pivot_max_m, old.stick_slip_max_pp_m,
-                          old.step_bias_rate_per_second), (0., 0., 0.))
-        migrated = real2sim_config(asdict(old))
-        self.assertEqual(migrated.envs_per_shape, 512)
-        for key, expected in REAL2SIM_VALUES.items():
-            self.assertEqual(getattr(migrated, key), expected)
 
     def terms(self, z=0.001, xy=0., depth=0.015, tilt=0., yaw=0., force=0.,
               moment=0., success=False, failure=False, timeout=False, action=0., previous=0.,
@@ -247,6 +391,79 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             play_hysteresis_step(torch.ones_like(signal), signal, torch.zeros_like(signal)),
             signal, rtol=0, atol=0)
 
+    def test_wrench_deadzone_and_reference_force_rewards(self):
+        # 各向同性 3D 软死区：小于阈值归零，超出部分连续平移
+        width = torch.tensor([[0.5, 0.03], [0.5, 0.03]], dtype=torch.float64)
+        wrench = torch.tensor([[0.3, 0.4, 0.0, 0.01, 0.02, 0.0],
+                               [0.6, 0.8, 0.0, 0.0, 0.0, 0.05]], dtype=torch.float64)
+        out = wrench_deadzone(wrench, width)
+        torch.testing.assert_close(out[0], torch.zeros(6, dtype=torch.float64), atol=1e-12, rtol=0)
+        torch.testing.assert_close(out[1, :3], torch.tensor([0.3, 0.4, 0.0], dtype=torch.float64), atol=1e-12, rtol=0)
+        torch.testing.assert_close(out[1, 3:], torch.tensor([0.0, 0.0, 0.02], dtype=torch.float64), atol=1e-12, rtol=0)
+
+        # 配置校验与向后兼容
+        for bad in ({"force_deadzone": -0.1}, {"moment_deadzone": -0.01},
+                    {"wrench_reference_force_min_n": 3.0},
+                    {"wrench_reference_force_min_n": 10.0, "wrench_reference_force_max_n": 5.0},
+                    {"wall_friction_force": 10.0, "wrench_reference_force_min_n": 3.0,
+                     "wrench_reference_force_max_n": 8.0}):
+            with self.assertRaises(ValueError):
+                InsertionCfg(**bad)
+        legacy = InsertionCfg.from_checkpoint({})
+        self.assertEqual((legacy.force_deadzone, legacy.moment_deadzone), (0.0, 0.0))
+        self.assertIsNone(legacy.wrench_reference_force_min_n)
+        self.assertIsNone(legacy.wrench_reference_force_max_n)
+
+        # 参考力缩放奖励：入孔前压到 F_ref 免罚，超过按 2*F_ref 归一化；入孔过渡纯轴向 F_z <= F_ref 免罚
+        cfg = InsertionCfg(wall_friction_force=10.0, wrench_reference_force_min_n=3.0,
+                           wrench_reference_force_max_n=15.0, load_rate_cost_per_second=1.0)
+        zero1 = torch.zeros(2, dtype=torch.float64)
+        depth = torch.full((2,), 0.015, dtype=torch.float64)
+        zero6 = torch.zeros(2, 6, dtype=torch.float64)
+        flag = torch.zeros(2, dtype=torch.bool)
+        f_ref = torch.tensor([5.0, 10.0], dtype=torch.float64)
+        at_ref = torch.tensor([[0., 0., 5.0, 0., 0., 0.1], [0., 0., 10.0, 0., 0., 0.2]], dtype=torch.float64)
+        terms = completion_cost_terms(
+            cfg, zero1, depth, depth, 0.01, zero1, zero1, at_ref, zero6, zero6, flag, flag, flag,
+            tip_center_z=torch.tensor([0.002, -0.0015], dtype=torch.float64),
+            hole_force=at_ref[:, :3], wrench_change=at_ref, reference_force=f_ref)
+        torch.testing.assert_close(terms["force_penalty"], torch.zeros(2, dtype=torch.float64), atol=1e-12, rtol=0)
+        # 相同归一化倍数的超限力 (2*F_ref) 应给出完全一致的力惩罚；但 load_rate 保持固定物理参考（不随 F_ref 放大）
+        over = torch.tensor([[0., 0., 10.0, 0., 0., 0.], [0., 0., 20.0, 0., 0., 0.]], dtype=torch.float64)
+        terms_over = completion_cost_terms(
+            cfg, zero1, depth, depth, 0.01, zero1, zero1, over, zero6, zero6, flag, flag, flag,
+            tip_center_z=torch.tensor([0.002, 0.002], dtype=torch.float64),
+            hole_force=over[:, :3], wrench_change=over, reference_force=f_ref)
+        torch.testing.assert_close(terms_over["force_penalty"][0], terms_over["force_penalty"][1], atol=1e-12, rtol=0)
+        self.assertLess(float(terms_over["force_penalty"][0]), 0.0)
+        # 相同物理变化率 3 N 在不同 F_ref 下应受完全相同的 load_rate_penalty
+        same_delta = torch.tensor([[0., 0., 3.0, 0., 0., 0.], [0., 0., 3.0, 0., 0., 0.]], dtype=torch.float64)
+        terms_rate = completion_cost_terms(
+            cfg, zero1, depth, depth, 0.01, zero1, zero1, zero6, zero6, zero6, flag, flag, flag,
+            tip_center_z=torch.tensor([0.002, 0.002], dtype=torch.float64),
+            hole_force=zero6[:, :3], wrench_change=same_delta, reference_force=f_ref)
+        torch.testing.assert_close(terms_rate["load_rate_penalty"][0], terms_rate["load_rate_penalty"][1], atol=1e-12, rtol=0)
+        self.assertAlmostEqual(float(terms_rate["load_rate_penalty"][0]), -0.02 * (3.0 / 5.0) ** 2, places=12)
+
+        # 入孔防硬拧惩罚与大动作软约束（不限制向下压入 -dp_z）
+        cfg_act = InsertionCfg(inserted_action_cost_per_second=0.4, excess_action_cost_per_second=0.5)
+        # env0: 入孔前 1 mm，大向下压入 -30 mm（应零惩罚）；env1: 入孔 4.5 mm，大向上回抽 +10 mm + 横向/转动硬拧
+        act = torch.tensor([[0., 0., -30.0, 0., 0., 0.], [6.0, 0., 10.0, 8.0, 0., 0.]], dtype=torch.float64)
+        terms_act = completion_cost_terms(
+            cfg_act, zero1, depth, depth, 0.01, zero1, zero1, zero6, act, zero6, flag, flag, flag,
+            tip_center_z=torch.tensor([-0.001, -0.0045], dtype=torch.float64), hole_force=zero6[:, :3])
+        self.assertEqual(float(terms_act["inserted_action_penalty"][0]), 0.0)
+        self.assertEqual(float(terms_act["excess_action_penalty"][0]), 0.0)
+        self.assertLess(float(terms_act["inserted_action_penalty"][1]), 0.0)
+        self.assertLess(float(terms_act["excess_action_penalty"][1]), 0.0)
+        # 入孔 4.5 mm 后纯向下推入 (-30 mm) 也不受 inserted_action_penalty 惩罚
+        push_only = torch.tensor([[0., 0., -30.0, 0., 0., 0.], [0., 0., -30.0, 0., 0., 0.]], dtype=torch.float64)
+        terms_push = completion_cost_terms(
+            cfg_act, zero1, depth, depth, 0.01, zero1, zero1, zero6, push_only, zero6, flag, flag, flag,
+            tip_center_z=torch.tensor([-0.0045, -0.010], dtype=torch.float64), hole_force=zero6[:, :3])
+        torch.testing.assert_close(terms_push["inserted_action_penalty"], torch.zeros(2, dtype=torch.float64))
+        torch.testing.assert_close(terms_push["excess_action_penalty"], torch.zeros(2, dtype=torch.float64))
+
     def test_zero_preinsertion_tilt_cost_and_depth_ramp(self):
         for z in (0.004, 0.):
             self.assertEqual(float(self.terms(z=z, tilt=5.)["orientation_penalty"]), 0.0)
@@ -257,7 +474,7 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
                         z=-inserted_mm*0.001, depth=depth, tilt=5.)["orientation_penalty"]
                     weight = min(inserted_mm/4., 1.)
                     self.assertAlmostEqual(float(penalty), -0.01*weight)
-            expected = -0.02*2.*math.tanh((depth-0.002)/depth)
+            expected = -0.02*2.*(1.-InsertionCfg().z_outer_cost_weight)*math.tanh((depth-0.002)/depth)
             self.assertAlmostEqual(
                 float(self.terms(z=-0.002, depth=depth)["position_penalty"]), expected)
         for z in (0.004, 0., -0.0075, -0.015):
@@ -316,9 +533,11 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         for shape in (*TRAIN_SHAPES, "circle"):
             with self.subTest(shape=shape):
                 g = geometry(shape)
+                peg_polygon = torch.tensor(g.peg_polygon, dtype=q.dtype)
                 group = SimpleNamespace(
-                    shape=shape, geometry=g, clearance=g.clearance,
-                    peg_polygon=torch.tensor(g.peg_polygon, dtype=q.dtype))
+                    shape=shape, geometry=g, clearance=g.clearance, peg_polygon=peg_polygon,
+                    geo=PreparedGeometry(g, torch.tensor(g.hole_polygon, dtype=q.dtype), peg_polygon),
+                    shape_params=q.new_tensor(g.definition.nominal_params(g)).expand(len(q), -1))
                 actual = PlantGroup.minimum_peg_height_offset(group, q)
                 if shape == "circle":
                     angles = torch.arange(8192, dtype=q.dtype)*2*math.pi/8192
@@ -368,11 +587,25 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         worst = self.reward(z=1000., xy=1000., tilt=180., yaw=180.,
                             force=1000., moment=1000., action=100., previous=-100.)
         self.assertGreaterEqual(worst, -cfg.completion_step_cost_bound)
-        self.assertLess(self.reward(failure=True), -cfg.completion_step_cost_bound / (1 - PPO_DISCOUNT))
+        self.assertLess(self.reward(failure=True), -cfg.hold_cost_bound)
+
+    def test_free_air_action_change_squared(self):
+        cfg = replace(InsertionCfg(), free_air_action_change_squared=True)
+        actions = torch.tensor([[0.5, 0, 0, 0, 0, 0], [3., 0, 0, 0, 0, 0]] * 2)
+        contact = torch.tensor([False, False, True, True])
+        _, cost = action_costs(cfg, actions, torch.zeros_like(actions), contact)
+        change = cfg.action_cost_cap * torch.tanh(actions[:, 0] / cfg.action_cost_cap)
+        torch.testing.assert_close(cost, torch.cat((
+            cfg.free_air_action_change_cost_per_second * change[:2].square(),
+            cfg.action_change_cost_per_second * change[2:])))
+        self.assertGreater(cfg.max_action_change_cost_per_second,
+                           InsertionCfg().max_action_change_cost_per_second)
 
     def test_squared_xy_and_linear_remaining_depth(self):
         cfg, legacy_cfg = InsertionCfg(), InsertionCfg.from_checkpoint({})
         self.assertEqual(legacy_cfg.xy_outer_cost_weight, 0.0)
+        self.assertEqual(legacy_cfg.z_outer_cost_weight, 0.0)
+        w_z, ceiling = cfg.z_outer_cost_weight, cfg.workspace_z_max_m
         eps, r_max = 0.05 * 0.01, cfg.workspace_xy_radius_m
         norm = r_max * r_max / (math.hypot(r_max, eps) + eps)
         radii = (0., 0.0002, 0.001, 0.0025, 0.005, 0.0075, 0.010, 0.020, 0.035)
@@ -384,15 +617,19 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
             for z in (0.004, 0., -0.0075, -0.015, -0.02):
                 with self.subTest(xy=xy, z=z):
                     z_term = math.tanh(max(z + 0.015, 0.) / 0.015)
+                    z_outer = min(max(z, 0.), ceiling) / ceiling
                     self.assertAlmostEqual(
                         float(self.terms(xy=xy, z=z, cfg=cfg)["position_penalty"]),
-                        -0.04 * (xy_term + z_term))
+                        -0.04 * (xy_term + (1.0 - w_z) * z_term + w_z * z_outer))
                     self.assertAlmostEqual(
                         float(self.terms(xy=xy, z=z, cfg=legacy_cfg)["position_penalty"]),
                         -0.04 * (fine + z_term))
             self.assertGreater(
                 float(self.terms(xy=xy, z=0.001, cfg=cfg)["position_penalty"]),
                 float(self.terms(xy=xy, z=0.020, cfg=cfg)["position_penalty"]))
+            self.assertGreater(
+                float(self.terms(xy=xy, z=0.040, cfg=cfg)["position_penalty"]),
+                float(self.terms(xy=xy, z=0.065, cfg=cfg)["position_penalty"]))
         xy_f32 = torch.tensor(radii + (0.050,), dtype=torch.float32)
         z1 = torch.zeros_like(xy_f32)
         z6 = torch.zeros(len(xy_f32), 6, dtype=torch.float32)
@@ -405,72 +642,93 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         for bad_weight in (-0.1, 1.1, float("nan")):
             with self.assertRaises(ValueError):
                 InsertionCfg(xy_outer_cost_weight=bad_weight)
+            with self.assertRaises(ValueError):
+                InsertionCfg(z_outer_cost_weight=bad_weight)
 
-    def test_bounded_stiffness_walk_math(self):
-        initial = torch.tensor([[300., 1500., 2500., 4., 8., 12.]], dtype=torch.float64)
-        lower, upper = initial * 0.9, initial * 1.1
-        current = initial.clone()
-        for index in range(200):
-            before = current.clone()
-            target = upper if index < 100 else lower
-            current = bounded_stiffness_step(current, target, initial, lower, upper, 0.01, 1., 0.05)
-            self.assertTrue(bool((current >= lower).all() & (current <= upper).all()))
-            self.assertTrue(bool(((current - before).abs() <= initial * 0.05 * 0.01 + 1e-10).all()))
+    def test_six_spring_impedance_stiction_deadband(self):
         group = SimpleNamespace(
             gain_q=torch.tensor([[1., 0., 0., 0.]], dtype=torch.float64),
             k=torch.tensor([[200., 200., 200., 4., 4., 4.]], dtype=torch.float64),
             d=torch.tensor([[10., 10., 10., 1., 1., 1.]], dtype=torch.float64),
             stiction=torch.tensor([[0.6, 0.6, 0.6, 0.06, 0.06, 0.06]], dtype=torch.float64))
         zero_v = torch.zeros(1, 3, dtype=torch.float64)
-        inside = PlantGroup.impedance(group, torch.tensor([[0.002, -0.003, 0.]], dtype=torch.float64), zero_v, slice(0, 3))
+        inside = SixSpring.impedance(group, torch.tensor([[0.002, -0.003, 0.]], dtype=torch.float64), zero_v, slice(0, 3))
         torch.testing.assert_close(inside, zero_v)
-        outside = PlantGroup.impedance(
+        outside = SixSpring.impedance(
             group, torch.tensor([[0.005, -0.005, 0.]], dtype=torch.float64),
             torch.tensor([[0.01, 0., 0.]], dtype=torch.float64), slice(0, 3))
         torch.testing.assert_close(outside, torch.tensor([[0.3, -0.4, 0.]], dtype=torch.float64))
 
-    def test_target_lowpass_matches_critically_damped_step(self):
-        for omega in (30.0, 50.0):
-            x, v = torch.zeros(1), torch.zeros(1)
-            for step in range(1, 61):
-                v = lowpass_velocity(v, 1.0 - x, omega, 0.001)
-                x = x + v * 0.001
-                if step in (40, 60):
-                    t = step * 0.001
-                    self.assertAlmostEqual(float(x), 1 - (1 + omega*t)*math.exp(-omega*t), delta=0.02)
-
-    def test_action_flip_and_velocity_reversal_metrics(self):
-        flips, pairs = sign_flips(torch.tensor([[1., -1., 0.05]]), torch.tensor([[-1., -2., -1.]]))
-        self.assertEqual((int(flips), int(pairs)), (1, 2))
-        reversed_, valid = velocity_reversals(torch.tensor([[1e-3, 0.], [1e-3, 0.], [1e-5, 0.]]),
-                                              torch.tensor([[-1e-3, 0.], [0., 1e-3], [-1e-3, 0.]]))
-        self.assertEqual(reversed_.tolist(), [True, False, False])
-        self.assertEqual(valid.tolist(), [True, True, False])
-
-    def test_clearance_difficulty_and_noise_curriculum(self):
-        levels = (0.002, 0.001, 0.0005, 0.00025, 0.00015, 0.0001)
-        curriculum = SuccessNoiseCurriculum(("square", "triangle"), clearances=levels, noise_levels=10)
-        self.assertEqual(curriculum.clearance, 0.002)
-        self.assertAlmostEqual(curriculum.difficulty, 0.25)
-        self.assertEqual(curriculum.scale, 0.)
-        self.assertFalse(curriculum.update({"square": [True] * 999, "triangle": [True] * 1000}))
-        for i, expected_clearance in enumerate(levels[1:], start=1):
-            self.assertTrue(curriculum.update({"square": [True] * 1000, "triangle": [True] * 1000}))
-            self.assertEqual(curriculum.clearance, expected_clearance)
-            self.assertAlmostEqual(curriculum.difficulty, 0.25 + 0.75 * (i / 5))
-            self.assertEqual(curriculum.scale, 0.)
-        self.assertTrue(curriculum.update({"square": [True] * 1000, "triangle": [True] * 1000}))
-        self.assertEqual(curriculum.clearance, 0.0001)
-        self.assertAlmostEqual(curriculum.difficulty, 1.0)
-        self.assertAlmostEqual(curriculum.scale, 0.1)
-        restored = SuccessNoiseCurriculum(("square", "triangle"), clearances=levels, noise_levels=10)
+    def test_adr_adjusts_noise_and_clearance_independently(self):
+        curriculum = ADRCurriculum(("square", "triangle"), 0.002, 0.0001)
+        full = {"square": [True] * 10, "triangle": [True] * 10}
+        mid = {"square": [True] * 7 + [False] * 3, "triangle": [True] * 7 + [False] * 3}
+        none: tuple[list[bool], list[bool]] = ([], [])
+        self.assertEqual((curriculum.clearance_for("square"), curriculum.difficulty), (0.002, 0.))
+        self.assertFalse(curriculum.update(full, {"square": ([True] * 199, []), "triangle": none}))
+        self.assertTrue(curriculum.update(full, {"square": ([True], []), "triangle": none}))
+        self.assertEqual(curriculum.phi, {"square": [0.05, 0.], "triangle": [0., 0.]})
+        self.assertEqual(curriculum.floor, {"square": [0., 0.], "triangle": [0., 0.]})
+        self.assertEqual(curriculum.difficulty, 0.)
+        # 间隙维单独计数；缓冲带内且已在下限时不再调节
+        self.assertFalse(curriculum.update(full, {"square": ([], [True] * 130 + [False] * 70), "triangle": none}))
+        self.assertFalse(curriculum.update(full, {"square": ([], [False] * 200), "triangle": none}))
+        # 难侧未晋级但整体 > 80%：提前收紧易侧下限（不超过 hi）；整体在 50%–80% 内停止收缩
+        self.assertTrue(curriculum.update(full, {"square": ([True] * 150 + [False] * 50, []), "triangle": none}))
+        self.assertEqual(curriculum.phi["square"], [0.05, 0.])
+        self.assertEqual(curriculum.floor["square"], [0.05, 0.])
+        self.assertFalse(curriculum.update(full, {"square": ([True] * 150 + [False] * 50, []), "triangle": none}))
+        # 边界失败时先放松易侧下限，再退回难侧上限
+        self.assertTrue(curriculum.update(mid, {"square": ([False] * 200, []), "triangle": none}))
+        self.assertEqual((curriculum.phi["square"], curriculum.floor["square"]), ([0.05, 0.], [0., 0.]))
+        self.assertFalse(curriculum.update(mid, {"square": ([True] * 150 + [False] * 50, []), "triangle": none}))
+        self.assertEqual(curriculum.floor["square"], [0., 0.])
+        for _ in range(20):
+            curriculum.update(full, {"square": ([True] * 200, [True] * 200),
+                                     "triangle": ([True] * 200, [True] * 200)})
+        self.assertEqual(curriculum.phi, {"square": [1., 1.], "triangle": [1., 1.]})
+        self.assertEqual(curriculum.floor, {"square": [0.05, 0.], "triangle": [0., 0.]})
+        self.assertEqual((curriculum.difficulty, curriculum.scale_for("square")), (1., 1.))
+        self.assertAlmostEqual(curriculum.noise_floor_for("square"), 0.05)
+        self.assertAlmostEqual(curriculum.clearance_for("triangle"), 0.0001)
+        self.assertEqual((curriculum.noise_floor_for("triangle"), curriculum.clearance_ceiling_for("triangle")),
+                         (0., 0.002))
+        # 难侧满后易侧边界向难侧收拢，直到整维钉在最难值
+        for _ in range(20):
+            curriculum.update(full, {"square": ([True] * 200, [True] * 200),
+                                     "triangle": ([True] * 200, [True] * 200)})
+        self.assertEqual(curriculum.phi, {"square": [1., 1.], "triangle": [1., 1.]})
+        self.assertEqual(curriculum.floor, {"square": [1., 1.], "triangle": [1., 1.]})
+        self.assertEqual((curriculum.difficulty, curriculum.scale_for("square"),
+                          curriculum.noise_floor_for("square")), (1., 1., 1.))
+        self.assertAlmostEqual(curriculum.clearance_for("square"), 0.0001)
+        self.assertAlmostEqual(curriculum.clearance_ceiling_for("square"), 0.0001)
+        self.assertTrue(curriculum.update(full, {"square": ([], [False] * 200), "triangle": none}))
+        self.assertEqual((curriculum.phi["square"], curriculum.floor["square"]), ([1., 1.], [1., 0.95]))
+        self.assertAlmostEqual(curriculum.clearance_for("square"), 0.0001)
+        self.assertAlmostEqual(curriculum.clearance_ceiling_for("square"), 0.002 * 0.05 ** 0.95)
+        restored = ADRCurriculum(("square", "triangle"), 0.002, 0.0001)
         restored.load_state_dict(curriculum.state_dict())
         self.assertEqual(restored.state_dict(), curriculum.state_dict())
-        invalid_cases: tuple[dict[str, Any], ...] = (
-            {"time_cost_per_second": 0}, {"safety_failure_penalty": 1},
-            {"noise_curriculum_mode": "success"},
-        )
-        for values in invalid_cases:
+        # 兼容旧版单标量 φ ∈ [0, 2] 检查点
+        legacy = ADRCurriculum(("square", "triangle"), 0.002, 0.0001)
+        legacy.load_state_dict({
+            "phi": {"square": [0.7, 2.0], "triangle": [1.25, 0.5]},
+            "boundary": {"square": [[0, 0], [0, 0]], "triangle": [[0, 0], [0, 0]]},
+            "windows": {"square": [True], "triangle": [False]},
+        })
+        self.assertEqual(legacy.phi, {"square": [0.7, 1.0], "triangle": [1.0, 0.5]})
+        self.assertEqual(legacy.floor, {"square": [0.0, 1.0], "triangle": [0.25, 0.0]})
+        self.assertAlmostEqual(legacy.difficulty, 0.7)
+        cfg = InsertionCfg(noise_curriculum=True, noise_curriculum_mode="adr",
+                           shape_randomization=True, shapes=("triangle",))
+        self.assertEqual(cfg.noise_scale(0), 0.)
+        with self.assertRaises(ValueError):
+            InsertionCfg(noise_curriculum_mode="adr")
+        with self.assertRaises(ValueError):
+            InsertionCfg(noise_curriculum=True, noise_curriculum_mode="adr",
+                         shape_randomization=True, shapes=("square",))
+        for values in ({"time_cost_per_second": 0}, {"safety_failure_penalty": 1}, {"noise_curriculum_mode": "success"}):
             with self.assertRaises(ValueError):
                 InsertionCfg(**values)
 
@@ -487,7 +745,7 @@ class BatchedEnvIntegrationTests(unittest.TestCase):
             tip_calibration_error=0, grasp_position_error=0, sensor_rotation_error=0,
             rotation_bias=0,
             position_noise=0, rotation_noise=0, force_noise=0, moment_noise=0,
-            initial_z_max=0.02, target_lowpass=False,
+            initial_z_max=0.02,
         )
         cls.env = InsertionEnv(replace(cls.cfg, physics_cuda_graph=True,
                                       observation_cuda_graph=True), cls.device)
@@ -564,9 +822,10 @@ class BatchedEnvIntegrationTests(unittest.TestCase):
                 self.assertTrue(bool((values.abs() <= bound + 1e-7).all()))
                 self.assertLess(float(values.min()), -0.9 * bound)
                 self.assertGreater(float(values.max()), 0.9 * bound)
-            self.assertTrue(bool(((tip[:, 2] >= 0.001-1e-7) & (tip[:, 2] <= 0.01+1e-7)).all()))
-            self.assertLess(float(tip[:, 2].min()), 0.0019)
-            self.assertGreater(float(tip[:, 2].max()), 0.0091)
+            z_max = 0.001 + 0.009 * difficulty
+            self.assertTrue(bool(((tip[:, 2] >= 0.001-1e-7) & (tip[:, 2] <= z_max+1e-7)).all()))
+            self.assertLess(float(tip[:, 2].min()), 0.001 + 0.1 * (z_max - 0.001))
+            self.assertGreater(float(tip[:, 2].max()), z_max - 0.1 * (z_max - 0.001))
             for axis in range(3):
                 bound = math.radians(20) * difficulty
                 self.assertTrue(bool((rv[:, axis].abs() <= bound + 1e-6).all()))
@@ -610,36 +869,15 @@ class BatchedEnvIntegrationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replace(cfg, initial_plane_margin=value)
 
-    def test_cuda_graph_equivalence_and_live_clearance_upgrade(self):
-        cfg = InsertionCfg(shapes=("square",), envs_per_shape=4, episode_seconds=0.08,
-                           clearance_curriculum=True, noise_curriculum=True,
-                           noise_curriculum_mode="success",
-                           physics_cuda_graph=True, observation_cuda_graph=True)
+    def test_cuda_graph_capture_with_adr(self):
+        cfg = InsertionCfg(shapes=("triangle",), shape_randomization=True, envs_per_shape=4,
+                           episode_seconds=0.08, clearance_curriculum=True, noise_curriculum=True,
+                           noise_curriculum_mode="adr", physics_cuda_graph=True, observation_cuda_graph=True)
         env = InsertionEnv(cfg, self.device)
         group = env.groups[0]
-        self.assertEqual(group.clearance, 0.002)
-        self.assertEqual(group.sim.wp_data.naconmax, group.n * 64)
-        self.assertEqual(group.sim.wp_data.njmax, 256)
-        self.assertAlmostEqual(group.difficulty, 0.25)
-        env.step(torch.zeros(4, 6, device=self.device))
-        self.assertIsNotNone(group.physics_rollout_graph)
-        self.assertIsNotNone(group.reset_constants_graph)
-        self.assertIsNotNone(group.action_graph)
-        self.assertIsNotNone(group.outcome_graph)
-        env.noise_curriculum.windows["square"].extend([True] * 996)
-        env.record_curriculum_outcomes(torch.tensor([[0, 1, 1, 1]] * 4, device=self.device))
-        logs = env.advance_noise_curriculum()
-        self.assertEqual(group.clearance, 0.001)
-        self.assertEqual(group.sim.wp_data.naconmax, group.n * 64)
-        self.assertEqual(group.sim.wp_data.njmax, 256)
-        self.assertIsNone(group.physics_rollout_graph)
-        self.assertIsNone(group.reset_constants_graph)
-        self.assertIsNone(group.action_graph)
-        self.assertIsNone(group.outcome_graph)
-        self.assertAlmostEqual(group.difficulty, 0.40)
-        torch.testing.assert_close(group.peg_polygon, torch.tensor(
-            group.geometry.peg_polygon, dtype=torch.float32, device=self.device))
-        self.assertAlmostEqual(float(logs["curriculum/clearance_mm"]), 1.0)
+        self.assertEqual(group.clearance, 0.0001)
+        self.assertEqual(group.clearance_max, 0.002)
+        self.assertAlmostEqual(group.difficulty, 0.)
         for _ in range(4):
             obs, rewards, _, _ = env.step(torch.zeros(4, 6, device=self.device))
             self.assertTrue(torch.isfinite(obs["actor"]).all())
@@ -755,7 +993,7 @@ class BatchedEnvIntegrationTests(unittest.TestCase):
             align_goal_z_to_observation=True,
             rotation_bias=math.radians(1.5),
             stagnation_cost_per_second=2.5,
-            safety_failure_penalty=800.0,
+            safety_failure_penalty=250.0,
             dynamics="train",
             training=False,
         )
@@ -789,99 +1027,14 @@ class BatchedEnvIntegrationTests(unittest.TestCase):
                 torch.testing.assert_close(rew_c, rew_e, rtol=1e-5, atol=2e-6)
                 torch.testing.assert_close(done_c, done_e)
 
-
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-class Real2SimPlantTests(unittest.TestCase):
-    device = "cuda:0"
-
-    def test_real_plant_matches_measured_step_and_z_deadband(self):
-        cfg = InsertionCfg(shapes=("square",), envs_per_shape=1, training=False, dynamics="real",
-                           tip_calibration_error=0., initial_tilt=0., target_lowpass=True,
-                           initial_yaw=0., initial_z_min=0.04, initial_z_max=0.05, workspace_z_max_m=0.07)
-        group = InsertionEnv(cfg, self.device).groups[0]
-        # 0.1 kg 表观质量的实机应紧跟 20 ms 延迟后的部署低通轨迹，偏差不超过 0.3 N 死区 (约 0.15) 加余量
-        ideal = [0.] + [1 - (1 + 30*t) * math.exp(-30*t) for t in (0.02*i for i in range(1, 10))]
-        for axis, step in ((0, 0.003), (2, 0.003)):
-            group.reset(torch.arange(1, device=self.device))
-            group.slip_amplitude.zero_()
-            nominal = group.nominal_offset + group.calibration
-            start = tip_pose(*group.state()[:2], nominal)
-            goal = start.clone()
-            goal[:, axis] += step
-            fractions = []
-            with torch.inference_mode():
-                for _ in range(10):
-                    actions = torch.zeros(1, 6, device=self.device)
-                    actions[:, :3] = (goal - tip_pose(*group.state()[:2], nominal)) / cfg.translation_limit
-                    group.prepare_actions(actions)
-                    group.advance_physics()
-                    fractions.append(float((tip_pose(*group.state()[:2], nominal) - start)[0, axis]) / step)
-            if axis == 0:
-                self.assertLess(fractions[0], 0.05, fractions)
-                self.assertLess(max(abs(a - b) for a, b in zip(fractions, ideal)), 0.2, (fractions, ideal))
-            else:
-                self.assertLess(max(abs(f) for f in fractions), 0.05, fractions)
-
-    def test_lowpass_off_episode_follows_light_mass_impedance_step(self):
-        cfg = InsertionCfg(shapes=("square",), envs_per_shape=1, training=False, dynamics="real",
-                           tip_calibration_error=0., initial_tilt=0., initial_yaw=0.,
-                           initial_z_min=0.04, initial_z_max=0.05, workspace_z_max_m=0.07,
-                           target_lowpass=True, target_lowpass_off_probability=1.0)
-        group = InsertionEnv(cfg, self.device).groups[0]
-        group.reset(torch.arange(1, device=self.device))
-        group.slip_amplitude.zero_()
-        torch.testing.assert_close(group.lowpass_omega, torch.full((1, 3), math.sqrt(6500.), device=self.device))
-        nominal = group.nominal_offset + group.calibration
-        start = tip_pose(*group.state()[:2], nominal)
-        goal = start.clone()
-        goal[:, 0] += 0.003
-        fractions = []
-        with torch.inference_mode():
-            for _ in range(8):
-                actions = torch.zeros(1, 6, device=self.device)
-                actions[:, :3] = (goal - tip_pose(*group.state()[:2], nominal)) / cfg.translation_limit
-                group.prepare_actions(actions)
-                group.advance_physics()
-                fractions.append(float((tip_pose(*group.state()[:2], nominal) - start)[0, 0]) / 0.003)
-        # 20 ms 延迟后由 80 rad/s、ζ=0.35 的轻质量响应追阶跃，明显快于部署低通并带超调
-        self.assertLess(fractions[0], 0.05, fractions)
-        self.assertGreater(fractions[2], 0.7, fractions)
-        self.assertGreater(max(fractions), 1.05, fractions)
-
-    def test_motion_vibration_is_narrowband_scaled_and_free_air_change_costlier(self):
-        cfg = InsertionCfg(shapes=("square",), envs_per_shape=256, training=False,
-                           vibration_force_min_n=1.0, vibration_force_max_n=1.0)
-        group = InsertionEnv(cfg, self.device).groups[0]
-        samples = []
-        with torch.inference_mode():
-            for step in range(400):
-                group.update_vibration()
-                if step >= 100:
-                    samples.append(group.vibration_state[:, 0].clone())
-        unit = torch.stack(samples)
-        self.assertAlmostEqual(float(unit.std()), 1.0, delta=0.08)
-        lag1 = float((unit[1:] * unit[:-1]).mean() / unit.square().mean())
-        self.assertGreater(lag1, 0.2)
-        group.sim.data.qvel[:] = 0
-        group.update_vibration()
-        self.assertEqual(float(group.vibration.abs().max()), 0.0)
-        terms = lambda contact: completion_cost_terms(
-            cfg, torch.zeros(1), torch.ones(1)*0.02, torch.ones(1)*0.01, 0.01, torch.zeros(1),
-            torch.zeros(1), torch.zeros(1, 6), torch.ones(1, 6), -torch.ones(1, 6),
-            torch.tensor([False]), torch.tensor([False]), torch.tensor([False]),
-            in_contact=torch.tensor([contact]))["action_change_penalty"]
-        self.assertAlmostEqual(float(terms(False) / terms(True)),
-                               cfg.free_air_action_change_cost_per_second / cfg.action_change_cost_per_second,
-                               places=4)
-
     def test_downstream_inertial_wrench_uses_sensor_and_offset_com_geometry(self):
         cfg = InsertionCfg(shapes=("square",), envs_per_shape=64, training=False)
         group = InsertionEnv(cfg, self.device).groups[0]
         group.reset(torch.arange(64, device=self.device))
         distance = (group.sensor_offset - group.nominal_offset)[:, 2]
-        self.assertTrue(bool(((distance >= 0.08 - 1e-6) & (distance <= 0.16 + 1e-6)).all()))
-        self.assertEqual((real2sim_config(asdict(cfg)).sensor_tip_min_m,
-                          InsertionCfg.from_checkpoint({}).sensor_tip_min_m), (0.18, None))
+        self.assertTrue(bool(((distance >= cfg.sensor_tip_min_m - 1e-6)
+                              & (distance <= cfg.sensor_tip_max_m + 1e-6)).all()))
+        self.assertIsNone(InsertionCfg.from_checkpoint({}).sensor_tip_min_m)
         a = torch.tensor([2.0, -1.0, 0.5], device=self.device)
         alpha = torch.tensor([3.0, 5.0, -2.0], device=self.device)
         group.sim.data.qfrc_constraint[:] = 0
@@ -902,6 +1055,7 @@ class Real2SimPlantTests(unittest.TestCase):
         cfg = InsertionCfg(shapes=("square",), envs_per_shape=16, training=True,
                            hard_state_reset_probability=1.0)
         group = InsertionEnv(cfg, self.device).groups[0]
+        group.difficulty = 1.
         stored = torch.tensor([0.004, -0.003, 0.006], device=self.device)
         group.hard_pos[:] = stored
         group.hard_q[:] = rotvec_quat(torch.tensor([[0.02, -0.01, 0.05]], device=self.device))
@@ -914,19 +1068,6 @@ class Real2SimPlantTests(unittest.TestCase):
         evaluation.hard_valid[:] = True
         evaluation.reset(torch.arange(16, device=self.device))
         self.assertFalse(bool(evaluation.hard_start.any()))
-
-    def test_step_wrench_bias_injected_once_within_range(self):
-        cfg = InsertionCfg(shapes=("square",), envs_per_shape=8, training=False,
-                           force_bias=0., moment_bias=0., step_bias_rate_per_second=1e6)
-        group = InsertionEnv(cfg, self.device).groups[0]
-        with torch.inference_mode():
-            group.step(torch.zeros(8, 6, device=self.device))
-            first = group.wrench_bias.clone()
-            group.step(torch.zeros(8, 6, device=self.device))
-        torch.testing.assert_close(group.wrench_bias, first)
-        force, moment = first[:, :3].norm(dim=-1), first[:, 3:].norm(dim=-1)
-        self.assertTrue(bool(((force >= 1.0 - 1e-5) & (force <= 3.5 + 1e-5)).all()))
-        self.assertTrue(bool(((moment >= 0.1 - 1e-5) & (moment <= 0.6 + 1e-5)).all()))
 
 
 if __name__ == "__main__":

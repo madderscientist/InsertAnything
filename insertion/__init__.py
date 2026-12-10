@@ -1,47 +1,14 @@
-"""六自由度多几何力控插入核心包"""
+"""六自由度多几何力控插入核心包；按可替换模块组织，各功能从子模块显式导入
 
-from .config import (ALL_SHAPES, CLEARANCE_CURRICULUM_LEVELS, HOLE_DEPTH_M,
-                     InsertionCfg, PPO_DISCOUNT, TRAIN_SHAPES, runner_config)
-from .curriculum import SuccessNoiseCurriculum
-from .env import InsertionEnv, PlantGroup, bounded_stiffness_step, completion_cost_terms
-from .geometry import (Geometry, RoughTile, build_model, geometry, inset_polygon,
-                       model_xml, rough_surface_tiles, symmetry_count)
-from .shapes import InsertionShape, get_shape
-from .transforms import (action_target, actor_observation, canonical_quat,
-                         quat_inv, quat_mul, quat_rotvec, rotate, rotvec_quat,
-                         tip_pose, transform_wrench)
+可组合核心轴
+- 执行器（仓库根 actuators/）：Actuator 协议 + compose()，在 six_spring 与 piper_x 间局部替换
+- 插头与孔几何（shapes/ + geometry）：ShapeDefinition 注册表，任意增删几何而不改仿真与训练主线
+- 策略与记忆（model + spatial_memory/）：SkipRNNModel / minGRU / gSDE 与可插拔空间记忆网格
+- 算法与课程（ppo/ + curriculum）：SmoothPPO 钩子可扩展子类（如 rough_surface/）、ADR 自动域随机化
 
-__all__ = [
-    "ALL_SHAPES",
-    "CLEARANCE_CURRICULUM_LEVELS",
-    "Geometry",
-    "HOLE_DEPTH_M",
-    "InsertionCfg",
-    "InsertionEnv",
-    "InsertionShape",
-    "PPO_DISCOUNT",
-    "PlantGroup",
-    "RoughTile",
-    "SuccessNoiseCurriculum",
-    "TRAIN_SHAPES",
-    "action_target",
-    "actor_observation",
-    "bounded_stiffness_step",
-    "build_model",
-    "canonical_quat",
-    "completion_cost_terms",
-    "geometry",
-    "get_shape",
-    "inset_polygon",
-    "model_xml",
-    "quat_inv",
-    "quat_mul",
-    "quat_rotvec",
-    "rotate",
-    "rotvec_quat",
-    "rough_surface_tiles",
-    "runner_config",
-    "symmetry_count",
-    "tip_pose",
-    "transform_wrench",
-]
+环境与训练管线
+- config / contract：强校验配置（兼容旧检查点）与机器可读部署契约
+- env/：在 simulation.group 基础上组合形状随机化、粗糙面与困难状态回放的向量环境
+- training/：检查点原子保存、断点恢复、守护进程与多卡分布式 PPO
+- policy / evaluation：冻结策略加载与无存活偏差成功率评估
+"""
