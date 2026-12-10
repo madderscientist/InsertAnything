@@ -1,4 +1,7 @@
-"""第二阶段专用训练入口：随机空间频率/幅度的凹凸不平上表面 + 无超时自主脱困持续训练"""
+"""第二阶段训练入口：随机空间频率/幅度的凹凸不平上表面 + 长回合自主脱困持续训练
+
+    python -m rough_surface.train_rough_surface --source-checkpoint <第一阶段检查点> --output <运行目录>
+"""
 
 import argparse
 import copy
@@ -15,347 +18,15 @@ import sys
 import time
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from rsl_rl.algorithms import PPO
 
-from insertion import InsertionCfg, TRAIN_SHAPES
-from insertion.transforms import rotate, tip_pose
-from train import (ContinuousRunner, LiveInsertionEnv, TrainingStopped,
-                   atomic_json, contract, health_state, resume_training,
-                   stop_worker)
-
-
-class RoughLiveInsertionEnv(LiveInsertionEnv):
-    """在标准训练环境基础上实时监控多贴片接触缓冲水位与长回合脱困统计"""
-
-    def __init__(self, cfg: InsertionCfg, device: str, output: Path, metadata: dict,
-                 publish: bool = True):
-        import warp as wp
-
-        super().__init__(cfg, device, output, metadata, publish=publish)
-        self.insertion_cfg = cfg
-        self.nacon_views = {
-            g.shape: wp.to_torch(g.sim.wp_data.nacon) for g in self.groups}
-        self.nefc_views = {
-            g.shape: wp.to_torch(g.sim.wp_data.nefc) for g in self.groups}
-        self.nacon_limits = {
-            g.shape: int(g.sim.wp_data.naconmax) for g in self.groups}
-        self.njmax_limits = {
-            g.shape: int(g.sim.wp_data.njmax) for g in self.groups}
-        self.peak_nacon = {
-            s: torch.zeros(1, dtype=torch.int64, device=self.device) for s in cfg.shapes}
-        self.peak_nefc = {
-            s: torch.zeros(1, dtype=torch.int64, device=self.device) for s in cfg.shapes}
-        self.contact_overflow_steps = {
-            s: torch.zeros(1, dtype=torch.int64, device=self.device) for s in cfg.shapes}
-        self.escaped_stuck_counts = {
-            s: torch.zeros(3, dtype=torch.int64, device=self.device) for s in cfg.shapes}
-        self.rim_stall_steps = {
-            g.shape: torch.zeros(g.n, dtype=torch.int64, device=self.device) for g in self.groups}
-
-    @torch.no_grad()
-    def current_wedge_gate(self) -> torch.Tensor:
-        cfg = self.insertion_cfg
-        gates = []
-        for group in self.groups:
-            pos, q, _, _ = group.state()
-            tip = tip_pose(pos, q, group.offset)
-            xy = torch.linalg.vector_norm(tip[:, :2], dim=-1)
-            lowest_z = tip[:, 2] + group.minimum_peg_height_offset(q)
-            if cfg.inserted_load_cost:
-                z_weight = (1.0 + tip[:, 2] / cfg.inserted_load_depth_m).clamp(0.0, 1.0)
-            else:
-                z_weight = (tip[:, 2] >= 0.0).to(tip.dtype)
-            not_at_goal = (tip[:, 2] > group.goal[:, 2] + 0.0005).to(tip.dtype)
-            prog_pos = torch.cat((tip[:, :2], tip[:, 2:3].clamp_max(0.0)), dim=-1)
-            eff_speed = torch.linalg.vector_norm(prog_pos - group.tip_ema, dim=-1) / cfg.stagnation_window_seconds
-            stalled = (1.0 - eff_speed / cfg.stagnation_speed_threshold_mps).clamp(0.0, 1.0).square()
-            outside_rim = ((xy > 0.0012 * cfg.scale) | (lowest_z > 0.0005 * cfg.scale)).to(tip.dtype)
-            warmup = ((group.length.to(tip.dtype) * 0.02 - 0.6) / 0.3).clamp(0.0, 1.0)
-            rim_deadlock = ((self.rim_stall_steps[group.shape].to(tip.dtype) - 110.0) / 25.0).clamp(0.0, 1.0)
-            spatial_gate = torch.maximum(outside_rim * warmup, rim_deadlock)
-            is_rough_world = (group.surface_max_height > 1e-4).to(tip.dtype)
-            hole_f = rotate(q, group.raw_wrench[:, :3])
-            horiz_f = torch.linalg.vector_norm(hole_f[:, :2], dim=-1)
-            force_wall_gate = ((horiz_f - 0.6) / 0.8).clamp(0.0, 1.0)
-            perched_gate = ((lowest_z - 0.0004 * cfg.scale) / (0.0006 * cfg.scale)).clamp(0.0, 1.0)
-            step_contact_gate = torch.maximum(force_wall_gate, perched_gate)
-            clear_z = group.surface_max_height + 0.0015 * cfg.scale
-            below_clear = ((clear_z - lowest_z) / (0.002 * cfg.scale)).clamp(0.0, 1.0)
-            gates.append(
-                is_rough_world * step_contact_gate * z_weight
-                * not_at_goal * stalled * spatial_gate * below_clear
-            )
-        return torch.cat(gates, dim=0)
-
-    def step(self, actions: torch.Tensor):
-        result = super().step(actions)
-        dones = result[2]
-        terminal = result[3]["terminal"]
-        cfg = self.insertion_cfg
-        offset = 0
-        for group in self.groups:
-            s = group.shape
-            nacon = self.nacon_views[s].to(dtype=torch.int64, device=self.device)
-            max_nefc = self.nefc_views[s].amax().to(dtype=torch.int64, device=self.device).unsqueeze(0)
-            self.peak_nacon[s] = torch.maximum(self.peak_nacon[s], nacon)
-            self.peak_nefc[s] = torch.maximum(self.peak_nefc[s], max_nefc)
-            overflow = (nacon >= self.nacon_limits[s]) | (max_nefc >= self.njmax_limits[s])
-            self.contact_overflow_steps[s].add_(overflow.to(torch.int64))
-
-            sec = slice(offset, offset + group.n)
-            pos, q, _, _ = group.state()
-            tip = tip_pose(pos, q, group.offset)
-            prog_pos = torch.cat((tip[:, :2], tip[:, 2:3].clamp_max(0.0)), dim=-1)
-            eff_speed = torch.linalg.vector_norm(prog_pos - group.tip_ema, dim=-1) / cfg.stagnation_window_seconds
-            is_stalled = (
-                (eff_speed < cfg.stagnation_speed_threshold_mps * 0.7)
-                & (tip[:, 2] > group.goal[:, 2] + 0.0005)
-                & ~dones[sec].bool()
-            )
-            self.rim_stall_steps[s] = torch.where(
-                is_stalled, self.rim_stall_steps[s] + 1, torch.zeros_like(self.rim_stall_steps[s]))
-
-            ended_success = dones[sec] & (terminal["reason"][sec] == 1)
-            ep_len = terminal["length"][sec]
-            escaped_masks = torch.stack((
-                ended_success & (ep_len > 400),
-                ended_success & (ep_len > 1500),
-                ended_success & (ep_len > 3000),
-            ))
-            self.escaped_stuck_counts[s].add_(escaped_masks.sum(dim=1).to(torch.int64))
-            offset += group.n
-        return result
-
-    def contact_diagnostics_report(self) -> dict:
-        lengths = self.episode_length_buf.float()
-        quantiles = torch.quantile(
-            lengths, torch.tensor([0.5, 0.9, 0.95, 0.99], device=lengths.device)
-        ).cpu().tolist()
-        shapes_report = {}
-        any_overflow = False
-        for s in self.peak_nacon:
-            p_nacon = int(self.peak_nacon[s].item())
-            p_nefc = int(self.peak_nefc[s].item())
-            ov_steps = int(self.contact_overflow_steps[s].item())
-            any_overflow = any_overflow or (ov_steps > 0)
-            esc8, esc30, esc60 = self.escaped_stuck_counts[s].cpu().tolist()
-            shapes_report[s] = {
-                "peak_nacon": p_nacon,
-                "naconmax": self.nacon_limits[s],
-                "nacon_utilization": round(p_nacon / max(1, self.nacon_limits[s]), 6),
-                "peak_nefc": p_nefc,
-                "njmax": self.njmax_limits[s],
-                "nefc_utilization": round(p_nefc / max(1, self.njmax_limits[s]), 6),
-                "contact_overflow_steps": ov_steps,
-                "escaped_success_gt_8s": int(esc8),
-                "escaped_success_gt_30s": int(esc30),
-                "escaped_success_gt_60s": int(esc60),
-            }
-        return {
-            "timestamp": time.time(),
-            "contact_overflow_detected": any_overflow,
-            "active_episode_steps": {
-                "median": round(quantiles[0], 1),
-                "p90": round(quantiles[1], 1),
-                "p95": round(quantiles[2], 1),
-                "p99": round(quantiles[3], 1),
-                "max": int(self.episode_length_buf.max().item()),
-                "stuck_over_8s_envs": int((self.episode_length_buf > 400).sum().item()),
-                "stuck_over_30s_envs": int((self.episode_length_buf > 1500).sum().item()),
-                "stuck_over_60s_envs": int((self.episode_length_buf > 3000).sum().item()),
-                "total_envs": int(self.num_envs),
-            },
-            "shapes": shapes_report,
-        }
-
-
-class RoughStagePPO(PPO):
-    """Rao-Blackwellized PPO with annealed pathwise wedge-lift bootstrap and hard KL/LR guardrails."""
-
-    rough_env: RoughLiveInsertionEnv
-    wedge_gates: torch.Tensor
-    escape_loss_coef: float
-    escape_half_life: float
-    lift_target: float
-    lift_scale: float
-    min_lr: float
-    max_lr: float
-    update_count: int
-
-    def attach_rough_escape(self, env: RoughLiveInsertionEnv, *, escape_loss_coef: float,
-                            lift_target: float, lift_scale: float,
-                            min_lr: float = 1.5e-5, max_lr: float = 5.0e-5,
-                            escape_half_life: float = 600.0) -> None:
-        self.rough_env = env
-        self.escape_loss_coef = float(escape_loss_coef)
-        self.escape_half_life = max(1.0, float(escape_half_life))
-        self.lift_target = float(lift_target)
-        self.lift_scale = float(lift_scale)
-        self.min_lr = float(min_lr)
-        self.max_lr = float(max_lr)
-        self.update_count = 0
-        self.learning_rate = min(self.max_lr, max(self.min_lr, float(self.learning_rate)))
-        for pg in self.optimizer.param_groups:
-            pg["lr"] = self.learning_rate
-        self.wedge_gates = torch.zeros(
-            self.storage.num_transitions_per_env, self.storage.num_envs, device=self.device)
-
-    def act(self, obs):
-        if hasattr(self, "rough_env") and self.storage.step < self.wedge_gates.shape[0]:
-            self.wedge_gates[self.storage.step].copy_(self.rough_env.current_wedge_gate())
-        return super().act(obs)
-
-    def update(self) -> dict[str, float]:
-        if not hasattr(self, "rough_env"):
-            return super().update()
-
-        active_coef = self.escape_loss_coef * (
-            0.08 + 0.92 * (0.5 ** (self.update_count / self.escape_half_life))
-        )
-        self.update_count += 1
-
-        mean_value_loss = 0.0
-        mean_surrogate_loss = 0.0
-        mean_entropy = 0.0
-        mean_escape_loss = 0.0
-        executed_updates = 0
-        generator = self.storage.recurrent_mini_batch_generator(
-            self.num_mini_batches, self.num_learning_epochs)
-        mini_batch_size = self.storage.num_envs // self.num_mini_batches
-
-        for batch_idx, batch in enumerate(generator):
-            mb_i = batch_idx % self.num_mini_batches
-            start = mb_i * mini_batch_size
-            stop = (mb_i + 1) * mini_batch_size
-            gate_batch = self.wedge_gates[:, start:stop]
-            original_batch_size = batch.observations.batch_size[0]
-
-            if self.normalize_advantage_per_mini_batch:
-                with torch.no_grad():
-                    batch.advantages = (batch.advantages - batch.advantages.mean()) / (
-                        batch.advantages.std() + 1e-8)
-
-            self.actor(
-                batch.observations,
-                masks=batch.masks,
-                hidden_state=batch.hidden_states[0],
-                stochastic_output=True,
-            )
-            actions_log_prob = self.actor.get_output_log_prob(batch.actions)
-            values = self.critic(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[1])
-            distribution_params = tuple(p[:original_batch_size] for p in self.actor.output_distribution_params)
-            entropy = self.actor.output_entropy[:original_batch_size]
-
-            if self.desired_kl is not None and self.schedule == "adaptive":
-                with torch.inference_mode():
-                    kl = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)
-                    kl_mean = torch.mean(kl)
-                    if kl_mean > self.desired_kl * 3.5 and executed_updates > 0:
-                        self.learning_rate = max(self.min_lr, self.learning_rate / 1.5)
-                        for param_group in self.optimizer.param_groups:
-                            param_group["lr"] = self.learning_rate
-                        break
-                    if self.gpu_global_rank == 0:
-                        if kl_mean > self.desired_kl * 2.0:
-                            self.learning_rate = max(self.min_lr, self.learning_rate / 1.5)
-                        elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                            self.learning_rate = min(self.max_lr, self.learning_rate * 1.3)
-                    for param_group in self.optimizer.param_groups:
-                        param_group["lr"] = self.learning_rate
-
-            ratio = torch.exp(actions_log_prob - torch.squeeze(batch.old_actions_log_prob))
-            surrogate = -torch.squeeze(batch.advantages) * ratio
-            surrogate_clipped = -torch.squeeze(batch.advantages) * torch.clamp(
-                ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)
-            surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
-
-            if self.use_clipped_value_loss:
-                value_clipped = batch.values + (values - batch.values).clamp(-self.clip_param, self.clip_param)
-                value_losses = (values - batch.returns).pow(2)
-                value_losses_clipped = (value_clipped - batch.returns).pow(2)
-                value_loss = torch.max(value_losses, value_losses_clipped).mean()
-            else:
-                value_loss = (batch.returns - values).pow(2).mean()
-
-            if active_coef > 0:
-                pred_mean = distribution_params[0]
-                deficit_z = (self.lift_target - pred_mean[..., 2]).clamp_min(0.0) / self.lift_scale
-                escape_loss = active_coef * (
-                    gate_batch * F.smooth_l1_loss(
-                        deficit_z, torch.zeros_like(deficit_z), reduction="none", beta=0.15)
-                ).mean()
-            else:
-                escape_loss = torch.zeros((), device=self.device)
-
-            loss = (
-                surrogate_loss
-                + self.value_loss_coef * value_loss
-                - self.entropy_coef * entropy.mean()
-                + escape_loss
-            )
-
-            self.optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-            nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-            self.optimizer.step()
-
-            mean_value_loss += value_loss.item()
-            mean_surrogate_loss += surrogate_loss.item()
-            mean_entropy += entropy.mean().item()
-            mean_escape_loss += escape_loss.item()
-            executed_updates += 1
-
-        denom = max(1, executed_updates)
-        self.storage.clear()
-        return {
-            "value": mean_value_loss / denom,
-            "surrogate": mean_surrogate_loss / denom,
-            "entropy": mean_entropy / denom,
-            "wedge_escape": mean_escape_loss / denom,
-        }
-
-
-class RoughStageRunner(ContinuousRunner):
-    env: RoughLiveInsertionEnv
-
-    def __init__(self, env: RoughLiveInsertionEnv, config: dict, output: Path, metadata: dict):
-        super().__init__(env, config, output, metadata)
-        escape_coef = float(metadata.get("escape_loss_coef", 0.35))
-        max_lr = float(metadata.get("max_lr", 5.0e-5))
-        lift_target = float(metadata.get(
-            "escape_lift_target", metadata["environment"].get("stagnation_lift_target", 5.5)))
-        self.alg.__class__ = RoughStagePPO
-        assert isinstance(self.alg, RoughStagePPO)
-        self.alg.attach_rough_escape(
-            env, escape_loss_coef=escape_coef, lift_target=lift_target,
-            lift_scale=10.0, min_lr=1.5e-5, max_lr=max_lr)
-
-    def save(self, path: str, infos: dict | None = None) -> None:
-        stopped = False
-        try:
-            super().save(path, infos)
-        except TrainingStopped:
-            stopped = True
-        it = self.current_learning_iteration
-        if it > 0 and it % 250 == 0:
-            arch_dir = self.output / "checkpoints"
-            arch_dir.mkdir(exist_ok=True)
-            arch_target = arch_dir / f"checkpoint_{it:08d}.pt"
-            if not arch_target.exists() and (self.output / "checkpoint.pt").is_file():
-                tmp_arch = arch_dir / f"checkpoint_{it:08d}.pt.tmp"
-                shutil.copyfile(self.output / "checkpoint.pt", tmp_arch)
-                tmp_arch.replace(arch_target)
-        if isinstance(self.env, RoughLiveInsertionEnv):
-            atomic_json(self.output / "contact_diagnostics.json", {
-                "iteration": self.current_learning_iteration,
-                "policy_steps": self.env.policy_steps,
-                **self.env.contact_diagnostics_report(),
-            })
-        if stopped:
-            raise TrainingStopped()
+from insertion.config import InsertionCfg, TRAIN_SHAPES
+from insertion.contract import contract
+from insertion.training import (TrainingStopped, atomic_json, health_state, resume_training, stop_worker,
+                                validate_ppo_batch_layout)
+from .algorithm import RoughStagePPO
+from .environment import RoughLiveInsertionEnv, RoughStageRunner
+from .validation import (CODE_ROOT, STAGE_MODULE, evaluate_stage_health, run_isolated_validation,
+                         validate_checkpoint)
 
 
 def build_stage_metadata(source_saved: dict, args: argparse.Namespace,
@@ -407,8 +78,6 @@ def build_stage_metadata(source_saved: dict, args: argparse.Namespace,
         observation_cuda_graph=args.observation_cuda_graph,
     )
     total_envs = cfg.envs_per_shape * len(cfg.shapes)
-    if total_envs % 4:
-        raise ValueError("total environment count must be divisible by 4")
     runner = copy.deepcopy(source_saved["infos"]["runner"])
     runner["seed"] = args.seed
     runner["save_interval"] = 1
@@ -422,7 +91,7 @@ def build_stage_metadata(source_saved: dict, args: argparse.Namespace,
         raise ValueError("init_action_std must lie within [min_action_std, max_action_std]")
     runner["actor"]["distribution_cfg"]["std_range"] = [args.min_action_std, args.max_action_std]
     runner["actor"]["distribution_cfg"]["init_std"] = args.init_action_std
-    return {
+    metadata = {
         "stage": "rough_surface_no_timeout",
         "source_checkpoint": str(source_path.resolve()),
         "source_iteration": int(source_saved["iter"]),
@@ -432,18 +101,20 @@ def build_stage_metadata(source_saved: dict, args: argparse.Namespace,
         "max_lr": args.max_lr,
         "environment": asdict(cfg),
         "runner": runner,
-        "contract": contract(cfg),
+        "contract": contract(cfg, runner),
         "simulation_devices": [args.device],
         "collection_backend": "serial",
     }
+    validate_ppo_batch_layout(metadata, distributed=False, recurrent_batches=True)
+    return metadata
 
 
 def bootstrap_stage(output: Path, source_checkpoint: Path, args: argparse.Namespace) -> None:
     if not source_checkpoint.is_file():
         raise FileNotFoundError(f"source checkpoint not found: {source_checkpoint}")
-    output.mkdir(parents=True, exist_ok=False)
     saved = torch.load(source_checkpoint, map_location="cpu", weights_only=True)
     metadata = build_stage_metadata(saved, args, source_checkpoint)
+    output.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(source_checkpoint, output / "bootstrap_source.pt")
     atomic_json(output / "config.json", metadata)
     atomic_json(output / "stage_manifest.json", {
@@ -467,6 +138,7 @@ def bootstrap_stage(output: Path, source_checkpoint: Path, args: argparse.Namesp
 
 def rough_worker(output: Path, device: str, attempt: int) -> None:
     metadata = json.loads((output / "config.json").read_text())
+    validate_ppo_batch_layout(metadata, distributed=False, recurrent_batches=True)
     cfg = InsertionCfg.from_checkpoint(metadata["environment"])
     torch.set_num_threads(1)
     torch.manual_seed(cfg.seed + attempt)
@@ -477,8 +149,7 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         resume_training(runner, cfg, attempt)
         max_lr = float(metadata.get("max_lr", 5.0e-5))
         runner.alg.learning_rate = min(max_lr, max(1.5e-5, float(runner.alg.learning_rate)))
-        for pg in runner.alg.optimizer.param_groups:
-            pg["lr"] = runner.alg.learning_rate
+        runner.alg.apply_adaptive_rate()
         if isinstance(runner.alg, RoughStagePPO):
             runner.alg.update_count = int(runner.current_learning_iteration)
     else:
@@ -490,8 +161,7 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         max_lr = float(metadata.get("max_lr", 5.0e-5))
         target_lr = min(max_lr, max(1.5e-5, float(metadata["runner"]["algorithm"]["learning_rate"])))
         runner.alg.learning_rate = target_lr
-        for pg in runner.alg.optimizer.param_groups:
-            pg["lr"] = target_lr
+        runner.alg.apply_adaptive_rate()
         old_std_range = source_saved["infos"]["runner"]["actor"]["distribution_cfg"]["std_range"]
         new_std_range = metadata["runner"]["actor"]["distribution_cfg"]["std_range"]
         init_std = float(metadata["runner"]["actor"]["distribution_cfg"].get("init_std", 0.40))
@@ -532,7 +202,6 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         group.noise_scale = 1.0
         seed = cfg.seed + index * 10007 + env.policy_steps + attempt
         group.generator.manual_seed(seed)
-        group.walk_generator.manual_seed(seed + 500003)
         group.reset(torch.arange(group.n, device=group.device))
 
     def request_stop(signum, frame):
@@ -550,139 +219,15 @@ def rough_worker(output: Path, device: str, attempt: int) -> None:
         logging.info("Rough-surface worker stopped cleanly with atomic checkpoint.")
 
 
-def evaluate_stage_health(output: Path, state: str, heartbeat: dict | None) -> dict:
-    diag_path = output / "contact_diagnostics.json"
-    term_path = output / "termination_counts.json"
-    diag = json.loads(diag_path.read_text()) if diag_path.is_file() else None
-    term = json.loads(term_path.read_text()) if term_path.is_file() else None
-    issues: list[str] = []
-    if state != "running":
-        issues.append(f"worker_state={state}")
-    if heartbeat is None:
-        issues.append("missing_heartbeat")
-    elif heartbeat.get("mean_episode_reward") is not None and not math.isfinite(
-            heartbeat["mean_episode_reward"]):
-        issues.append("nonfinite_mean_reward")
-    if diag is not None and diag.get("contact_overflow_detected", False):
-        issues.append("contact_or_constraint_buffer_overflow")
-    return {
-        "healthy": len(issues) == 0,
-        "issues": issues,
-        "iteration": None if heartbeat is None else heartbeat.get("iteration"),
-        "mean_episode_reward": None if heartbeat is None else heartbeat.get("mean_episode_reward"),
-        "contact_diagnostics": diag,
-        "termination_summary": None if term is None else term.get("shapes"),
-    }
-
-
-@torch.inference_mode()
-def validate_checkpoint_cli(output: Path, ckpt_path: Path, device: str, report_out: Path) -> None:
-    from evaluate import load_checkpoint
-    from insertion import InsertionEnv
-
-    torch.set_num_threads(1)
-    saved = torch.load(ckpt_path, map_location=device, weights_only=True)
-    meta_cfg = json.loads((output / "config.json").read_text())
-    base_cfg = InsertionCfg.from_checkpoint(meta_cfg["environment"])
-    _, actor = load_checkpoint(ckpt_path, device)
-
-    def run_suite(is_rough: bool, max_steps: int) -> dict:
-        cfg_eval = replace(
-            base_cfg,
-            envs_per_shape=512,
-            shape_env_counts=(),
-            training=False,
-            rough_surface=is_rough,
-            rough_low_spawn_prob=0.5 if is_rough else 0.0,
-            rough_min_amplitude_m=base_cfg.rough_min_amplitude_m if is_rough else 0.0,
-            rough_max_amplitude_m=base_cfg.rough_max_amplitude_m if is_rough else 0.0,
-            rough_flat_probability=0.0,
-            episode_seconds=max_steps * 0.02,
-            enable_timeout=True,
-            physics_cuda_graph=True,
-            observation_cuda_graph=True,
-        )
-        env = InsertionEnv(cfg_eval, device)
-        for idx, g in enumerate(env.groups):
-            g.difficulty = 1.0
-            g.noise_scale = 1.0
-            g.generator.manual_seed(90001 + idx * 1009)
-            g.walk_generator.manual_seed(190001 + idx * 1009)
-            g.reset(torch.arange(g.n, device=device))
-        obs = env.get_observations()
-        actor.reset()
-        n = env.num_envs
-        finished = torch.zeros(n, dtype=torch.bool, device=device)
-        succ_8s = torch.zeros(n, dtype=torch.bool, device=device)
-        succ_end = torch.zeros(n, dtype=torch.bool, device=device)
-        lift_ever = torch.zeros(n, dtype=torch.bool, device=device)
-        finish_step = torch.zeros(n, dtype=torch.long, device=device)
-        for step in range(max_steps):
-            act = actor(obs, stochastic_output=False)
-            if step >= 50:
-                lift_ever |= (~finished) & (act[:, 2] > 1.0)
-            obs, _, dones, info = env.step(act)
-            actor.reset(dones)
-            newly = dones.bool() & (~finished)
-            is_succ = newly & (info["terminal"]["reason"] == 1)
-            if step < 400:
-                succ_8s |= is_succ
-            succ_end |= is_succ
-            finish_step = torch.where(is_succ, torch.full_like(finish_step, step + 1), finish_step)
-            finished |= newly
-        shapes_sr = {}
-        off = 0
-        for g in env.groups:
-            sl = slice(off, off + g.n)
-            shapes_sr[g.shape] = round(float(succ_end[sl].float().mean().item()), 4)
-            off += g.n
-        mean_t = round(float(finish_step[succ_end].float().mean().item() * 0.02), 3) if succ_end.any() else 0.0
-        return {
-            "sr_8s": round(float(succ_8s.float().mean().item()), 4),
-            "sr_end": round(float(succ_end.float().mean().item()), 4),
-            "mean_success_seconds": mean_t,
-            "lift_episodes": int(lift_ever.sum().item()),
-            "lift_assisted_successes": int((lift_ever & succ_end).sum().item()),
-            "total_episodes": int(n),
-            "per_shape": shapes_sr,
-        }
-
-    flat_res = run_suite(False, 400)
-    rough_res = run_suite(True, 750)
-    atomic_json(report_out, {
-        "evaluated_at": time.time(),
-        "checkpoint": str(ckpt_path),
-        "iteration": int(saved["iter"]),
-        "flat_8s": flat_res,
-        "rough_15s": rough_res,
-    })
-
-
-def run_isolated_validation(output: Path, ckpt_source: Path, device: str) -> dict | None:
-    if not ckpt_source.is_file():
-        return None
-    snap = output / "eval_snapshot.pt"
-    report_out = output / "eval_latest.json"
-    shutil.copyfile(ckpt_source, snap)
-    res = subprocess.run([
-        sys.executable, "-u", str(Path(__file__).resolve()),
-        "--validate-checkpoint", str(snap),
-        "--validate-report", str(report_out),
-        "--output", str(output),
-        "--device", device,
-    ], check=False, timeout=900)
-    if res.returncode != 0 or not report_out.is_file():
-        logging.warning("Validation subprocess exited with code %s", res.returncode)
-        return None
-    return json.loads(report_out.read_text())
-
-
 def supervise_rough_stage(args: argparse.Namespace) -> None:
     output = args.output.resolve()
     if not args.resume:
         bootstrap_stage(output, args.source_checkpoint, args)
-    elif not (output / "config.json").is_file():
-        raise FileNotFoundError(f"resume requires {output / 'config.json'}")
+    else:
+        if not (output / "config.json").is_file():
+            raise FileNotFoundError(f"resume requires {output / 'config.json'}")
+        validate_ppo_batch_layout(json.loads((output / "config.json").read_text()),
+                                  distributed=False, recurrent_batches=True)
 
     if (output / "STOP").exists():
         raise RuntimeError("STOP exists; remove STOP before resuming")
@@ -757,10 +302,10 @@ def supervise_rough_stage(args: argparse.Namespace) -> None:
                 with (output / "training.log").open("a", buffering=1) as log:
                     started = time.time()
                     process = subprocess.Popen([
-                        sys.executable, "-u", str(Path(__file__).resolve()),
+                        sys.executable, "-u", "-m", STAGE_MODULE,
                         "--worker", "--output", str(output),
                         "--device", args.device, "--attempt", str(attempt),
-                    ], stdout=log, stderr=subprocess.STDOUT)
+                    ], stdout=log, stderr=subprocess.STDOUT, cwd=CODE_ROOT)
                     atomic_json(output / "processes.json", {
                         "supervisor_pid": os.getpid(),
                         "worker_pid": process.pid,
@@ -967,7 +512,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.validate_checkpoint is not None:
         assert args.validate_report is not None
-        validate_checkpoint_cli(
+        validate_checkpoint(
             args.output.resolve(), args.validate_checkpoint.resolve(),
             args.device, args.validate_report.resolve())
     elif args.worker:
