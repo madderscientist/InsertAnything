@@ -104,7 +104,6 @@ class InsertionCfg:
     initial_plane_margin: float = 0.0
     initial_tilt: float = math.radians(8)
     initial_yaw: float = math.radians(15)
-    initial_tilt_sampling: str = "cube"
     escape_tilt_deg: float = 35.0
     clearance_curriculum: bool = False
     clearance_levels: tuple[float, ...] = CLEARANCE_CURRICULUM_LEVELS
@@ -113,7 +112,6 @@ class InsertionCfg:
     noise_zero_steps: int = 25600
     noise_full_steps: int = 204800
     curriculum_steps: int = 256000
-    pose_curriculum_steps: int | None = None
     hard_state_reset_probability: float = 0.25
 
     # 策略观测、动作限制与传感模型
@@ -370,7 +368,6 @@ class InsertionCfg:
                 or not 0 <= self.initial_plane_margin <= self.initial_z_max
                 or (self.initial_z_near_max_m is not None
                     and not self.initial_z_min < self.initial_z_near_max_m < self.initial_z_max)
-                or self.initial_tilt_sampling not in ("cube", "disk")
                 or not (math.isfinite(self.escape_tilt_deg) and 10.0 < self.escape_tilt_deg <= 80.0)):
             raise ValueError("invalid workspace or initial pose bounds")
         footprint = self.scale * (math.sqrt(2) * .01 + .035 * math.sin(math.radians(self.escape_tilt_deg)))
@@ -391,8 +388,6 @@ class InsertionCfg:
                 raise ValueError("wrench reference force bounds must satisfy 0 < min <= max <= max_force and wall_friction_force <= max")
         if (not 0 <= self.gain_rotation_rad <= 0.5 or not 0 <= self.hard_state_reset_probability <= 1
                 or self.success_hold_steps < 1 or self.curriculum_steps < 1
-                or (self.pose_curriculum_steps is not None
-                    and (type(self.pose_curriculum_steps) is not int or self.pose_curriculum_steps < 1))
                 or not (math.isfinite(self.gravity_residual_mass_fraction) and 0 <= self.gravity_residual_mass_fraction <= 0.5)
                 or not (math.isfinite(self.gravity_residual_com_m) and 0 <= self.gravity_residual_com_m <= 0.05)
                 or not (math.isfinite(self.orientation_free_air_weight) and 0 <= self.orientation_free_air_weight <= 1)
@@ -484,8 +479,8 @@ class InsertionCfg:
             "wrench_hysteresis_fraction": 0.0, "force_deadzone": 0.0, "moment_deadzone": 0.0,
             "piper_admittance_inner_stiffness": None,
             "inserted_action_cost_per_second": 0.0, "excess_action_cost_per_second": 0.0,
-            "escape_tilt_deg": 35.0, "initial_tilt_sampling": "cube",
-            "initial_z_near_max_m": None, "pose_curriculum_steps": None,
+            "escape_tilt_deg": 35.0,
+            "initial_z_near_max_m": None,
             "gravity_residual_mass_fraction": 0.0, "gravity_residual_com_m": 0.0,
             "orientation_free_air_weight": 0.0, "orientation_far_weight": 0.0,
             "wrench_reference_force_min_n": None, "wrench_reference_force_max_n": None,

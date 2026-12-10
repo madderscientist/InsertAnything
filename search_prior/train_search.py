@@ -37,7 +37,7 @@ SEARCH_SHAPES = ("triangle", "pentagon", "hexagon", "l", "rectangle", "dual")
 # 1) 10 N 孔壁摩擦 + 参考力 F_ref ∈ [max(F_wall, 3), 15] N 归一化与联动奖励；
 # 2) 力传感器 3D 软死区 0.5 N / 0.03 N·m + 2% 滞回 + 1.5 N / 0.20 N·m 常值零偏 + ±10% 质量 / ±1 cm 质心重力补偿残差；
 # 3) 真机级闭环延迟（反馈 10–22 ms，目标 0–15 ms）与导纳内环刚度随机化（600–1000 N/m, 15–30 N·m/rad）；
-# 4) 宽初态覆盖（z 50/50 混合 [1,10]/[10,45] mm，圆盘倾角 ≤30°，偏航 ≤25°，逃逸 45°），独立位姿课程 500 轮爬满；
+# 4) 宽初态覆盖（z 50/50 混合 [1,10]/[10,45] mm，倾角每轴 ±25° 角落最大 35.4°，偏航 ±25°，逃逸 45°），随统一 ADR 难度课程同步推进；
 # 5) 0.6 s 稳态保持（30 步）、8 s 回合与 15% 困难状态重置。
 SHARED_DELAY_AND_INNER = dict(
     impedance_delay_ms=(10, 22), target_delay_ms=(0, 15),
@@ -53,9 +53,8 @@ MAIN_EARLY_DOMAIN = dict(
     hard_state_reset_probability=0.15, success_hold_steps=30,
     initial_z_min=0.001, initial_z_max=0.045, initial_z_near_max_m=0.010,
     initial_plane_margin=0.001, workspace_z_max_m=0.070,
-    initial_tilt=math.radians(30), initial_yaw=math.radians(25),
-    initial_tilt_sampling="disk", escape_tilt_deg=45.0,
-    pose_curriculum_steps=64000,
+    initial_tilt=math.radians(25), initial_yaw=math.radians(25),
+    escape_tilt_deg=45.0,
     orientation_free_air_weight=0.15, orientation_far_weight=0.5, z_outer_cost_weight=0.3,
     position_bias=0.002, moment_noise=0.001, grasp_position_error=0.00125,
     rotation_bias=math.radians(1.0),
@@ -169,8 +168,8 @@ def main() -> None:
                         help="follow the actor KL schedule (default), or specify a fixed critic learning rate")
     parser.add_argument("--target-std", type=float, default=0.20,
                         help="augmented-Lagrangian target geometric-mean action std floor (0 disables)")
-    parser.add_argument("--std-lr-scale", type=float, default=0.2,
-                        help="learning-rate scale for distribution.log_std relative to actor body (default: 0.2)")
+    parser.add_argument("--std-lr-scale", type=float, default=0.8,
+                        help="learning-rate scale for distribution.log_std relative to actor body (default: 0.8)")
     parser.add_argument("--gsde-resample-steps", type=int, default=25,
                         help="gSDE exploration matrix resample period in policy steps")
     parser.add_argument("--legacy-encoding", action="store_true",

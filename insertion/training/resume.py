@@ -57,8 +57,6 @@ def restore_environment_progress(env: InsertionEnv, cfg: InsertionCfg, saved: di
         else:
             group.difficulty = min(1., env.policy_steps / cfg.curriculum_steps)
             group.noise_scale = cfg.noise_scale(env.policy_steps)
-        if cfg.pose_curriculum_steps is not None and hasattr(group, "pose_difficulty_t"):
-            group.pose_difficulty_t.fill_(min(1., env.policy_steps / cfg.pose_curriculum_steps) if cfg.training else 1.)
         seed = cfg.seed + (index * world_size + rank) * 10007 + env.policy_steps + attempt
         group.generator.manual_seed(seed)
         group.reset(torch.arange(group.n, device=group.device))

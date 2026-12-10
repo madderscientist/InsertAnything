@@ -75,8 +75,7 @@ def contract(cfg: InsertionCfg, runner: dict | None = None) -> dict:
         "success_hold_steps": cfg.success_hold_steps,
         "training_noise": {
             "curriculum": {"enabled": cfg.noise_curriculum, "mode": cfg.noise_curriculum_mode,
-                           "clearance_levels_m": list(cfg.active_clearance_levels),
-                           "pose_curriculum_steps": cfg.pose_curriculum_steps},
+                           "clearance_levels_m": list(cfg.active_clearance_levels)},
             "position_std_m": cfg.position_noise, "rotation_vector_component_std_rad": cfg.rotation_noise,
             "force_std_n": cfg.force_noise, "moment_std_nm": cfg.moment_noise,
             "wrench_hysteresis_fraction_of_range": cfg.wrench_hysteresis_fraction,

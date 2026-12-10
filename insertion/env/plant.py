@@ -172,17 +172,15 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
             # 将名义目标深度同步平移纵向估计偏差 (h + Z)，使竖直到达实际深度 h 时 obs_z 恰好归零
             self.bias[ids, 2] = self.calibration[ids, 2] - grasp[:, 2]
         self.sample_sensing(ids)
-        p_scale = self.pose_scale()
-        pos = self.uniform(n, 3, -cfg.initial_xy, cfg.initial_xy) * p_scale
+        pos = self.uniform(n, 3, -cfg.initial_xy, cfg.initial_xy) * self.difficulty
         if cfg.initial_z_near_max_m is not None:
             near = self.uniform(n, 1, 0., 1.)[:, 0] < 0.5
-            z_near = cfg.initial_z_min + self.uniform(n, 1, 0., cfg.initial_z_near_max_m - cfg.initial_z_min)[:, 0] * p_scale
+            z_near = self.curriculum_uniform(n, 1, cfg.initial_z_min, cfg.initial_z_near_max_m, cfg.initial_z_min)[:, 0]
             z_far = cfg.initial_z_min + self.uniform(n, 1, cfg.initial_z_near_max_m - cfg.initial_z_min,
-                                                     cfg.initial_z_max - cfg.initial_z_min)[:, 0] * p_scale
+                                                     cfg.initial_z_max - cfg.initial_z_min)[:, 0] * self.difficulty
             pos[:, 2] = torch.where(near, z_near, z_far)
         else:
-            pos[:, 2] = cfg.initial_z_min + (self.uniform(n, 1, cfg.initial_z_min, cfg.initial_z_max)[:, 0]
-                                             - cfg.initial_z_min) * p_scale
+            pos[:, 2] = self.curriculum_uniform(n, 1, cfg.initial_z_min, cfg.initial_z_max, cfg.initial_z_min)[:, 0]
         q = self.sample_initial_orientation(n)
         if cfg.initial_plane_margin or cfg.rough_surface:
             plane_margin = (max(cfg.initial_plane_margin, 0.0005 * cfg.scale)
@@ -281,23 +279,10 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
         self.wall_force_z.copy_(wall_f)
         return wall_f
 
-    def pose_scale(self) -> float | torch.Tensor:
-        if self.cfg.pose_curriculum_steps is not None:
-            return self.pose_difficulty_t
-        return self.difficulty
-
     def sample_initial_orientation(self, n: int) -> torch.Tensor:
         cfg = self.cfg
-        p_scale = self.pose_scale()
-        yaw = self.uniform(n, 1, -cfg.initial_yaw, cfg.initial_yaw)[:, 0] * p_scale
-        if cfg.initial_tilt_sampling == "disk":
-            theta = self.uniform(n, 1, 0., 1.)[:, 0].sqrt() * cfg.initial_tilt * p_scale
-            az = self.uniform(n, 1, -math.pi, math.pi)[:, 0]
-            tilt_q = rotvec_quat(torch.stack((theta * az.cos(), theta * az.sin(), torch.zeros_like(theta)), -1))
-            yaw_q = rotvec_quat(torch.stack((torch.zeros_like(yaw), torch.zeros_like(yaw), yaw), -1))
-            return quat_mul(yaw_q, tilt_q)
-        rv = self.uniform(n, 3, -cfg.initial_tilt, cfg.initial_tilt) * p_scale
-        rv[:, 2] = yaw
+        rv = self.uniform(n, 3, -cfg.initial_tilt, cfg.initial_tilt) * self.difficulty
+        rv[:, 2] = self.uniform(n, 1, -cfg.initial_yaw, cfg.initial_yaw)[:, 0] * self.difficulty
         return rotvec_quat(rv)
 
     def minimum_peg_height_offset(self, q: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:

@@ -61,8 +61,6 @@ class SimulationGroup(Actuator):
         self.generator = torch.Generator(device=device).manual_seed(
             cfg.seed + ALL_SHAPES.index(shape) * 10007)
         self.difficulty = 0.0 if cfg.training else 1.0
-        # 独立位姿课程标量（0-d GPU 张量，原地更新以保持掩码重置 CUDA Graph 持续命中）
-        self.pose_difficulty_t = torch.tensor(0.0 if cfg.training else 1.0, device=device)
         self.constants: dict[tuple[float, ...], torch.Tensor] = {}
         self.noise_scale = cfg.noise_scale(0)
         # ADR 收拢阶段的回合噪声系数下限
