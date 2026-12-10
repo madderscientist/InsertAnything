@@ -17,11 +17,13 @@ python -m pip install numpy onnxruntime
 | Tensor | Shape | Meaning |
 |---|---|---|
 | `obs` | `[1,13]` | Unnormalized observation |
-| `h_in` | `[2,1,128]` | Previous GRU state |
+| `h_in` | `[layers,1,hidden_size]` | Previous GRU state |
+| `grid_in` *(optional)* | `[1,48,48,8]` | Previous spatial memory grid (only when `spatial_memory` is present in `contract.json`) |
 | `actions` | `[1,6]` | Unbounded deterministic mean |
-| `h_out` | `[2,1,128]` | Next GRU state |
+| `h_out` | `[layers,1,hidden_size]` | Next GRU state |
+| `grid_out` *(optional)* | `[1,48,48,8]` | Next spatial memory grid (only when `spatial_memory` is present in `contract.json`) |
 
-All tensors are finite, contiguous `float32`, with fixed batch size one. Do not normalize observations again or sample exploration noise. Exporting with `--onnx --prune-std` removes the unused standard-deviation head without changing mean actions.
+All tensors are finite, contiguous `float32`, with fixed batch size one. Do not normalize observations again or sample exploration noise. Exporting with `--onnx --prune-std` removes the unused standard-deviation head without changing mean actions. For spatial-memory checkpoints, the training-only surface-height decoder head is excluded from ONNX, and the grid is updated internally from `-obs[0,0:2]` (zero-initialize `grid_in` alongside `h_in` on every reset).
 
 ## 2. Frames and observations
 
@@ -40,9 +42,11 @@ q_HT = inverse(q_BH) * q_BT
 
 obs[0,0:3]   = p_goal_H - p_HT
 obs[0,3:7]   = canonical(inverse(q_HT) * q_goal_H)
-obs[0,7:10]  = filtered force at nominal tip, in T
-obs[0,10:13] = filtered moment about nominal tip, in T
+obs[0,7:10]  = filtered force at nominal tip, in T (divided by F_ref if wrench_normalization.enabled)
+obs[0,10:13] = filtered moment about nominal tip, in T (divided by M_ref if wrench_normalization.enabled)
 ```
+
+If `contract.json` has `wrench_normalization.enabled = true`, set a per-task reference force `F_ref` (within `reference_force_bounds_n`, at least the expected hole insertion friction) and scale both channels before feeding ONNX: `obs[0,7:10] = F_T / F_ref`, `obs[0,10:13] = M_T / (F_ref * moment_per_force_m)`. Keep the low-level admittance controller and safety limits in physical SI units (`N`, `N*m`).
 
 The goal is expressed in H; for example, `[0,0,-0.015]` is 15 mm insertion depth, not a universal target. Read the source configuration for training depths. Position error stays in fixed H; do not rotate it into T, add shape IDs or fold orientation by shape symmetry.
 
@@ -95,17 +99,29 @@ import numpy as np
 import onnxruntime as ort
 
 session = ort.InferenceSession("actor.onnx", providers=["CPUExecutionProvider"])
-h = np.zeros((2, 1, 128), dtype=np.float32)
+inputs = {tensor.name: tensor.shape for tensor in session.get_inputs()}
+h = np.zeros(inputs["h_in"], dtype=np.float32)
+grid = np.zeros(inputs["grid_in"], dtype=np.float32) if "grid_in" in inputs else None
 
 def reset_policy():
     h.fill(0)
+    if grid is not None:
+        grid.fill(0)
 
 def infer(obs):
-    global h
+    global h, grid
     obs = np.ascontiguousarray(obs, dtype=np.float32)
     if obs.shape != (1, 13) or not np.isfinite(obs).all():
         raise ValueError("Invalid observation")
-    actions, next_h = session.run(["actions", "h_out"], {"obs": obs, "h_in": h})
+    feeds = {"obs": obs, "h_in": h}
+    if grid is not None:
+        feeds["grid_in"] = grid
+        actions, next_h, next_grid = session.run(["actions", "h_out", "grid_out"], feeds)
+        if not np.isfinite(next_grid).all():
+            raise RuntimeError("Invalid policy spatial state")
+        grid = next_grid
+    else:
+        actions, next_h = session.run(["actions", "h_out"], feeds)
     if not np.isfinite(actions).all() or not np.isfinite(next_h).all():
         raise RuntimeError("Invalid policy output/state")
     h = next_h

@@ -10,8 +10,9 @@ from mujoco._functions import mj_forward
 from mujoco._structs import MjData, MjvCamera
 import torch
 
-from evaluate import load_checkpoint
-from insertion import ALL_SHAPES, InsertionCfg, InsertionEnv
+from insertion.policy import load_checkpoint
+from insertion.config import ALL_SHAPES, InsertionCfg
+from insertion.env import InsertionEnv
 
 
 def main() -> None:

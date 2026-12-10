@@ -22,11 +22,14 @@ from rsl_rl.models import RNNModel
 from rsl_rl.modules.normalization import EmpiricalNormalization
 from rsl_rl.utils import check_nan
 
-from .config import InsertionCfg
-from .env import InsertionEnv
-from .ppo import SMOOTH_PPO, SmoothPPO
-from train import (ContinuousRunner, LiveInsertionEnv, TrainingStopped, atomic_json,
-                   load_recovery_checkpoint, resume_training)
+from ..config import InsertionCfg
+from ..env import CURRICULUM_TRUNCATION, InsertionEnv
+from ..model import SKIP_RNN_MODEL, SkipRNNModel
+from ..ppo import SMOOTH_PPO, SmoothPPO
+from .checkpoint import atomic_json, load_recovery_checkpoint
+from .layout import validate_ppo_batch_layout
+from .resume import resume_training
+from .runner import ContinuousRunner, LiveInsertionEnv, TrainingStopped
 
 
 def validate_layout(metadata: dict, device: str) -> int:
@@ -36,13 +39,9 @@ def validate_layout(metadata: dict, device: str) -> int:
         raise ValueError("distributed PPO requires cuda:0 as primary and contiguous CUDA devices")
     if world_size > torch.cuda.device_count():
         raise ValueError("distributed PPO requests unavailable CUDA devices")
-    cfg = InsertionCfg.from_checkpoint(metadata["environment"])
-    if (cfg.envs_per_shape % world_size
-            or any(n % world_size for n in cfg.environment_counts)
-            or sum(cfg.environment_counts)//world_size % 4):
-        raise ValueError("each rank must have whole shape shards and an environment count divisible by four")
+    validate_ppo_batch_layout(metadata, distributed=True)
     if metadata["runner"]["algorithm"]["class_name"] not in ("PPO", SMOOTH_PPO) or any(
-            metadata["runner"][key]["class_name"] != "RNNModel" for key in ("actor", "critic")):
+            metadata["runner"][key]["class_name"] not in SHARED_MODELS for key in ("actor", "critic")):
         raise ValueError("distributed insertion training requires the existing recurrent PPO configuration")
     return world_size
 
@@ -54,13 +53,25 @@ def gather_batch(value: torch.Tensor) -> torch.Tensor:
     return gathered
 
 
-class SharedRNNModel(RNNModel):
+class SharedNormalization:
     def update_normalization(self, obs: TensorDict) -> None:
         if self.obs_normalization:
             if not isinstance(self.obs_normalizer, EmpiricalNormalization):
                 raise TypeError("expected the repository's empirical observation normalizer")
             values = torch.cat([obs[key] for key in self.obs_groups], dim=-1)
             self.obs_normalizer.update(gather_batch(values))
+
+
+class SharedRNNModel(SharedNormalization, RNNModel):
+    pass
+
+
+class SharedSkipRNNModel(SharedNormalization, SkipRNNModel):
+    pass
+
+
+SHARED_MODELS = {"RNNModel": "insertion.training.distributed:SharedRNNModel",
+                 SKIP_RNN_MODEL: "insertion.training.distributed:SharedSkipRNNModel"}
 
 
 def global_advantages(raw: torch.Tensor) -> torch.Tensor:
@@ -82,47 +93,58 @@ class SharedPPO(SmoothPPO):
 
 class DistributedInsertionEnv(LiveInsertionEnv):
     def __init__(self, cfg: InsertionCfg, rank: int, world_size: int, output: Path, metadata: dict):
-        local_cfg = replace(cfg, envs_per_shape=cfg.envs_per_shape//world_size,
-                            shape_env_counts=tuple(n//world_size for n in cfg.environment_counts),
-                            seed=cfg.seed+rank*1000003)
+        local_cfg = replace(cfg, envs_per_shape=cfg.envs_per_shape // world_size,
+                            shape_env_counts=tuple(n // world_size for n in cfg.environment_counts),
+                            seed=cfg.seed + rank * 1000003)
         device = f"cuda:{rank}"
         super().__init__(local_cfg, device, output,
-                         {**metadata, "simulation_devices": [device]}, publish=rank == 0)
+                         {**metadata, "simulation_devices": [device]})
         self.metadata, self.world_size = metadata, world_size
         self.curriculum_distributed = True
 
     def step(self, actions: torch.Tensor):
         result = super().step(actions)
-        self.total_transitions += self.num_envs*(self.world_size-1)
+        self.total_transitions += self.num_envs * (self.world_size - 1)
         return result
 
 
 def global_logging_step(env: InsertionEnv, rewards: torch.Tensor, dones: torch.Tensor,
                         extras: dict) -> tuple[torch.Tensor, torch.Tensor, dict]:
-    fields = [rewards, dones.float()]
-    if env.noise_curriculum is not None:
+    fields = [rewards, extras["terminal"]["reason"].float()]
+    collect_curriculum = env.noise_curriculum is not None
+    if collect_curriculum:
         fields.extend(((extras["terminal"]["reason"] == 1).float(),
-                       extras["terminal"]["curriculum_eligible"].float()))
+                       extras["terminal"]["curriculum_eligible"].float(),
+                       extras["terminal"]["curriculum_boundary"].float()))
     outcomes = gather_batch(torch.stack(fields, dim=1))
-    if env.noise_curriculum is not None:
+    if collect_curriculum:
         shape_ids = env.curriculum_shape_ids.repeat(dist.get_world_size())
         env.record_curriculum_outcomes(torch.stack(
-            (shape_ids, outcomes[:, 1], outcomes[:, 2], outcomes[:, 3]), dim=1))
+            (shape_ids, outcomes[:, 1], outcomes[:, 2], outcomes[:, 3], outcomes[:, 4]), dim=1))
     keys = [key for key in extras["log"] if not key.startswith("success/")]
     counts = []
     offset = 0
     for group in env.groups:
-        ended = dones[offset:offset+group.n]
-        reasons = extras["terminal"]["reason"][offset:offset+group.n]
+        ended = dones[offset:offset + group.n]
+        reasons = extras["terminal"]["reason"][offset:offset + group.n]
         counts.extend(((ended & (reasons == 1)).float().sum(), ended.float().sum()))
         offset += group.n
-    stats = torch.stack([extras["log"][key] for key in keys]+counts)
+    natural_ended = dones & (extras["terminal"]["reason"] != CURRICULUM_TRUNCATION)
+    hard = extras["terminal"]["hard_start"] & natural_ended
+    counts.extend((natural_ended.float().sum(), hard.float().sum(),
+                   (hard & (extras["terminal"]["reason"] == 1)).float().sum()))
+    stats = torch.stack([extras["log"][key] for key in keys] + counts)
     dist.all_reduce(stats)
-    logs = {key: stats[i]/dist.get_world_size() for i, key in enumerate(keys)}
+    logs = {key: stats[i] / dist.get_world_size() for i, key in enumerate(keys)}
     for i, group in enumerate(env.groups):
-        successes, episodes = stats[len(keys)+2*i:len(keys)+2*i+2]
+        successes, episodes = stats[len(keys) + 2 * i:len(keys) + 2 * i + 2]
         if env.noise_curriculum is None and episodes > 0:
-            logs[f"success/{group.shape}"] = successes/episodes
+            logs[f"success/{group.shape}"] = successes / episodes
+    total_ended, total_hard, total_hard_success = stats[-3:]
+    if total_ended > 0:
+        logs["episode/hard_start_fraction"] = total_hard / total_ended
+    if total_hard > 0:
+        logs["episode/hard_start_success"] = total_hard_success / total_hard
     return outcomes[:, 0], outcomes[:, 1].bool(), {"log": logs}
 
 
@@ -132,9 +154,9 @@ class DistributedRunner(ContinuousRunner):
     def __init__(self, env: DistributedInsertionEnv, metadata: dict, output: Path):
         metadata = {**metadata, "collection_backend": "distributed"}
         config = copy.deepcopy(metadata["runner"])
-        config["algorithm"]["class_name"] = "insertion.distributed:SharedPPO"
+        config["algorithm"]["class_name"] = "insertion.training.distributed:SharedPPO"
         for key in ("actor", "critic"):
-            config[key]["class_name"] = "insertion.distributed:SharedRNNModel"
+            config[key]["class_name"] = SHARED_MODELS[config[key]["class_name"]]
         super().__init__(env, config, output, metadata)
         self.env = env
         size = env.num_envs*self.gpu_world_size
@@ -172,13 +194,12 @@ class DistributedRunner(ContinuousRunner):
                 dist.all_reduce(timing, op=dist.ReduceOp.MAX)
                 self.current_learning_iteration = iteration
                 curriculum_logs = self.env.advance_noise_curriculum()
-                if curriculum_logs:
-                    self.logger.ep_extras.append(curriculum_logs)
                 self.logger.log(it=iteration, start_it=first,
                                 total_it=first+iterations if iterations is not None else iteration+1000,
                                 collect_time=float(timing[0]), learn_time=float(timing[1]),
                                 loss_dict=losses, learning_rate=self.alg.learning_rate,
-                                action_std=self.alg.actor.output_std, rnd_weight=None)
+                                action_std=self.alg.actor.output_std, rnd_weight=None,
+                                curriculum_logs=curriculum_logs)
                 sys.stdout.flush()
                 if verify:
                     self.verify_shared_state()
@@ -209,7 +230,9 @@ class DistributedRunner(ContinuousRunner):
     def verify_shared_state(self) -> None:
         if self.env.noise_curriculum is not None:
             state = self.env.noise_curriculum.state_dict()
-            values = [state["level"]]
+            values = [state.get("level", 0)]
+            for phi in state.get("phi", {}).values():
+                values.extend(phi)
             for window in state["windows"].values():
                 values.extend((len(window), *window))
             actual = torch.tensor(values, device=self.device)
@@ -256,7 +279,7 @@ def verify_physics(env: InsertionEnv) -> None:
             torch.testing.assert_close(actual[3]["terminal"][key], expected[3]["terminal"][key],
                                        atol=1e-7, rtol=1e-5)
         for group, other in zip(env.groups, reference.groups, strict=True):
-            for value in ("filtered_sensor", "peak_force", "peak_moment", "walk_current"):
+            for value in ("filtered_sensor", "peak_force", "peak_moment"):
                 torch.testing.assert_close(getattr(group, value), getattr(other, value),
                                            atol=1e-7, rtol=1e-5)
 

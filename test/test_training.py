@@ -1,4 +1,4 @@
-"""策略导出、检查点恢复、多卡分布式训练与可视化场景测试"""
+"""策略导出、检查点恢复、多卡分布式训练与可视化工具测试"""
 
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict, replace
@@ -17,27 +17,18 @@ from tensordict import TensorDict
 from rsl_rl.models import RNNModel
 
 from export_policy import OfflinePolicy, export_onnx
-from evaluate import load_checkpoint
-from insertion import ALL_SHAPES, InsertionCfg, InsertionEnv, SuccessNoiseCurriculum, runner_config
-from insertion.distributed import run_distributed, validate_layout
-from train import (ContinuousRunner, GroupedLogger, LiveInsertionEnv, TrainingStopped,
-                   adapt_training_layout, archive_checkpoint, atomic_json, contract,
-                   environment_config, health_state, load_recovery_checkpoint, main,
-                   prepare_runner_config, restore_environment_progress, resume_training)
-from viser_view import SnapshotScene, replay_config, replay_index, vector_arrow, visible_wrench_vector
-
-
-class FakeScene:
-    def add_line_segments(self, name, points, colors, **kwargs):
-        return SimpleNamespace(name=name, points=points, colors=colors)
-
-    def add_mesh_simple(self, name, vertices, faces, **kwargs):
-        del kwargs
-        return SimpleNamespace(name=name, vertices=vertices, faces=faces, remove=lambda: None)
-
-    def add_frame(self, name, **kwargs):
-        del kwargs
-        return SimpleNamespace(name=name, remove=lambda: None)
+from insertion.evaluation import evaluate_condition
+from insertion.config import InsertionCfg, runner_config
+from insertion.env import InsertionEnv
+from insertion.curriculum import ADRCurriculum, adaptive_environment_counts
+from insertion.training.distributed import run_distributed, validate_layout
+from insertion.contract import contract
+from insertion.training import (ContinuousRunner, GroupedLogger, LiveInsertionEnv, TrainingStopped,
+                                adapt_training_layout, archive_checkpoint, atomic_json, health_state,
+                                load_recovery_checkpoint, prepare_runner_config, resize_training,
+                                restore_environment_progress, resume_training, validate_training_layout)
+from visualization.env_view import live_config
+from visualization.scene import vector_arrow, visible_wrench_vector
 
 
 class PolicyAndViewerTests(unittest.TestCase):
@@ -91,11 +82,19 @@ class PolicyAndViewerTests(unittest.TestCase):
             self.assertLess(report["action_max_absolute_error"], 1e-5)
             manifest = json.loads((output / "contract.json").read_text())
             self.assertEqual(manifest["source"]["iteration"], 42)
-            self.assertEqual(manifest["onnx"]["inputs"], {"obs": [1, 13], "h_in": [2, 1, 128]})
+            self.assertEqual(manifest["hidden_state"], [1, "batch", 128])
+            self.assertEqual(manifest["onnx"]["inputs"], {"obs": [1, 13], "h_in": [1, 1, 128]})
             self.assertFalse(manifest["onnx"]["safety_checks_in_model"])
+            # 旧检查点 contract 残留错误 hidden_state 时，导出仍按实际模型刷新
+            stale = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            stale["infos"]["contract"]["hidden_state"] = [2, "batch", 128]
+            torch.save(stale, checkpoint)
+            export_onnx(checkpoint, root / "onnx_stale", 100)
+            refreshed = json.loads((root / "onnx_stale" / "contract.json").read_text())
+            self.assertEqual(refreshed["hidden_state"], [1, "batch", 128])
             with np.load(output / "test_vectors.npz") as vectors:
                 self.assertEqual(vectors["obs"].shape, (100, 1, 13))
-                self.assertEqual(vectors["h_out"].shape, (100, 2, 1, 128))
+                self.assertEqual(vectors["h_out"].shape, (100, 1, 1, 128))
                 self.assertEqual(np.flatnonzero(vectors["reset"]).tolist(), [0, 37, 74])
             self.assertTrue((output / "DEPLOYMENT_ONNX.md").is_file())
 
@@ -134,48 +133,78 @@ class PolicyAndViewerTests(unittest.TestCase):
             policy.reset()
             policy.step(p, q, goal, q, wrench)
 
-    def test_viser_scene_and_replay_helpers(self):
-        server = SimpleNamespace(scene=FakeScene(), atomic=nullcontext)
+    def test_live_config_helper(self):
         cfg = InsertionCfg(force_bias=0.5, moment_bias=0.01,
                            shape_env_counts=(15, 17, 16, 16, 16))
-        for shape in ALL_SHAPES:
-            scene = SnapshotScene(server, shape, cfg)
-            grasp = np.array([0.00125, -0.002, 0.0005])
-            plant = {"qpos": [0.001, -0.002, 0.06, 1., 0., 0., 0.],
-                     "grasp_offset": grasp.tolist(), "goal": [0., 0., -0.015],
-                     "wrench": [3., -4., 0., 0., 0., 0.2]}
-            scene.update(plant)
-            np.testing.assert_allclose(scene.tip.position,
-                                       np.array(plant["qpos"][:3]) + scene.nominal_tip + grasp)
-            np.testing.assert_allclose(scene.wrench_frame.position,
-                                       np.array(plant["qpos"][:3])+scene.nominal_tip+[0.03, 0., 0.02])
-            np.testing.assert_allclose(scene.wrench_vectors[0].points[0, 1], [0.018, -0.024, 0.])
-            np.testing.assert_allclose(scene.wrench_vectors[1].points[0, 1],
-                                       [0., 0., 0.06])
-            scene.remove()
-        zero = replay_config(asdict(cfg), "square", True)
-        self.assertEqual(zero.force_noise, 0.)
-        self.assertEqual(zero.force_bias, 0.)
-        self.assertEqual(zero.moment_bias, 0.)
-        self.assertEqual(zero.environment_counts, (1,))
-        circle = replay_config(asdict(cfg), "circle")
-        self.assertEqual(circle.shapes, ("circle",))
-        self.assertEqual(circle.environment_counts, (1,))
-        self.assertFalse(circle.training)
-        self.assertEqual(circle.position_bias, cfg.position_bias)
-        self.assertEqual(circle.position_noise, cfg.position_noise)
-        self.assertTrue(circle.terminate_on_overload)
-        diagnostic = replay_config(asdict(cfg), "circle", ignore_overload=True)
-        self.assertFalse(diagnostic.terminate_on_overload)
-        self.assertFalse(diagnostic.training)
-        self.assertEqual(diagnostic.max_force, cfg.max_force)
-        self.assertEqual(diagnostic.max_moment, cfg.max_moment)
+        live = live_config(asdict(cfg), "circle")
+        self.assertEqual(live.shapes, ("circle",))
+        self.assertEqual(live.environment_counts, (1,))
+        self.assertTrue(live.training)
+        self.assertEqual(live.terminate_on_overload, cfg.terminate_on_overload)
+        self.assertEqual(live.position_noise, cfg.position_noise)
         with self.assertRaisesRegex(ValueError, "terminate_on_overload"):
             replace(cfg, terminate_on_overload="invalid")  # type: ignore[arg-type]
-        self.assertEqual(replay_index(1., 400), 50)
 
 
 class RuntimeAndDistributedTests(unittest.TestCase):
+    def test_independent_gsde_likelihood_matches_sampling_and_feature_gradient(self):
+        from insertion.model import GSDEDistribution
+
+        dist = GSDEDistribution(1, resample_steps=1)
+        dist.init_mlp_weights(torch.nn.Sequential(torch.nn.Linear(2, 1)))
+        with torch.no_grad():
+            dist.log_std.copy_(torch.tensor([[0.1], [0.4]]).log())
+        mean = torch.zeros(3, 1)
+        features = torch.tensor([[1., 1.], [1., 1.], [0., 0.]], requires_grad=True)
+        dist.update_features(mean, features)
+        action = torch.full_like(mean, 0.3)
+        features_gradient, scales_gradient = torch.autograd.grad(dist.log_prob(action).sum(), (features, dist.log_std))
+        self.assertTrue(torch.isfinite(scales_gradient).all())
+        self.assertTrue(torch.isfinite(features_gradient).all())
+        self.assertEqual(features_gradient[-1].abs().sum(), 0.)
+        with torch.no_grad():
+            shift = torch.zeros_like(features)
+            shift[0, 0] = 0.001
+            dist.update_features(mean, features + shift)
+            upper = dist.log_prob(action)[0]
+            dist.update_features(mean, features - shift)
+            lower = dist.log_prob(action)[0]
+            torch.testing.assert_close(features_gradient[0, 0], (upper - lower) / 0.002, atol=1e-4, rtol=0.)
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(7)
+                first, second = dist.sample(), dist.sample()
+                torch.manual_seed(7)
+                expected = torch.distributions.Normal(mean, dist.std)
+                torch.testing.assert_close(first, expected.sample(), rtol=0., atol=0.)
+                torch.testing.assert_close(second, expected.sample(), rtol=0., atol=0.)
+                self.assertNotEqual(first[-1].item(), second[-1].item())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_start_and_resume_give_new_episodes_the_full_timeout(self):
+        torch.set_num_threads(1)
+        cfg = InsertionCfg(shapes=("square",), envs_per_shape=8, dynamics="nominal",
+                           initial_z_min=0.015, initial_z_max=0.02, episode_seconds=0.12)
+        config = runner_config(4)
+        metadata = {"environment": asdict(cfg), "runner": config, "contract": contract(cfg)}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            for attempt in range(2):
+                env = InsertionEnv(cfg, "cuda:0")
+                runner = ContinuousRunner(env, config, output, metadata)
+                resume_training(runner, cfg, attempt)
+                group = env.groups[0]
+                self.assertFalse(bool(group.length.any()))
+                self.assertTrue(torch.equal(group.position_history_length, group.length))
+                actions = torch.zeros(env.num_envs, env.num_actions, device=env.device)
+                for step in range(1, env.max_episode_length + 1):
+                    _, _, done, extras = env.step(actions)
+                    terminal = extras["terminal"]
+                    self.assertTrue(bool((terminal["length"] == step).all()))
+                    self.assertTrue(bool((done.bool() == (step == env.max_episode_length)).all()))
+                    self.assertTrue(torch.equal(done.bool(), terminal["time_outs"]))
+                if attempt == 0:
+                    runner.save(str(output / "checkpoint.pt"))
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_captured_termination_statistics_match_eager_without_double_counting(self):
         environments = []
@@ -214,14 +243,13 @@ class RuntimeAndDistributedTests(unittest.TestCase):
                   "curriculum/noise_scale": 0.2, "reward/action_penalty": -0.001,
                   "curriculum/success/triangle": 0.9, "curriculum/difficulty": 1.}
         for order in (list(values), list(reversed(values))):
-            logger.ep_extras = [{key: torch.tensor(values[key]) for key in order},
-                                {"curriculum/success/square": torch.tensor(0.6)}]
+            logger.ep_extras = [{key: torch.tensor(values[key]) for key in order}]
             logger.writer.reset_mock()
             output = io.StringIO()
             with redirect_stdout(output):
                 logger.log(it=0, start_it=0, total_it=1, collect_time=1., learn_time=1.,
                            loss_dict={}, learning_rate=0.001, action_std=torch.ones(1),
-                           rnd_weight=None)
+                           rnd_weight=None, curriculum_logs={"curriculum/success/square": torch.tensor(0.6)})
             rows = [line.strip().split(":", 1)[0] for line in output.getvalue().splitlines()
                     if line.strip().split(":", 1)[0] in values]
             self.assertEqual(rows, sorted(values))
@@ -234,6 +262,58 @@ class RuntimeAndDistributedTests(unittest.TestCase):
                        loss_dict={}, learning_rate=0.001, action_std=torch.ones(1),
                        rnd_weight=None, print_minimal=True)
         self.assertNotIn("reward/time_penalty:", output.getvalue())
+
+        # Range/vector curriculum metrics render as [min, max] arrays and log /min, /max scalars to TB.
+        logger.writer.reset_mock()
+        logger.ep_extras = []
+        with redirect_stdout(io.StringIO()) as output:
+            logger.log(it=3, start_it=0, total_it=10, collect_time=1., learn_time=1.,
+                       loss_dict={}, learning_rate=0.001, action_std=torch.ones(1),
+                       rnd_weight=None, curriculum_logs={
+                           "curriculum/clearance_mm/pentagon": torch.tensor([0.5195, 0.7009]),
+                           "curriculum/difficulty/pentagon": torch.tensor([0.35, 0.45]),
+                       })
+        rendered = output.getvalue()
+        self.assertIn("curriculum/clearance_mm/pentagon: [0.5195, 0.7009]", rendered)
+        self.assertIn("curriculum/difficulty/pentagon: [0.3500, 0.4500]", rendered)
+        calls = {call.args[0]: call.args[1] for call in logger.writer.add_scalar.call_args_list}
+        self.assertAlmostEqual(float(calls["curriculum/clearance_mm/pentagon/min"]), 0.5195, places=4)
+        self.assertAlmostEqual(float(calls["curriculum/clearance_mm/pentagon/max"]), 0.7009, places=4)
+        self.assertAlmostEqual(float(calls["curriculum/difficulty/pentagon/min"]), 0.35, places=4)
+        self.assertAlmostEqual(float(calls["curriculum/difficulty/pentagon/max"]), 0.45, places=4)
+
+    def test_nonwriter_rank_does_not_buffer_curriculum_logs(self):
+        config = prepare_runner_config(runner_config(4))
+        config["algorithm"]["rnd_cfg"] = None
+        logger = GroupedLogger(None, config, {}, 4, True, 2, 1, "cpu")
+        for iteration in range(3):
+            logger.log(it=iteration, start_it=0, total_it=3, collect_time=1., learn_time=1.,
+                       loss_dict={}, learning_rate=0.001, action_std=torch.ones(1), rnd_weight=None,
+                       curriculum_logs={"curriculum/difficulty": torch.tensor(0.5)})
+            self.assertEqual(logger.ep_extras, [])
+
+    def test_heartbeat_reports_active_curriculum_bounds_and_step_noise(self):
+        shapes = ("triangle", "hexagon")
+        cfg = InsertionCfg(shapes=shapes, shape_randomization=True, clearance_curriculum=True,
+                           noise_curriculum=True, noise_curriculum_mode="adr")
+        group = SimpleNamespace(shape=shapes[0], clearance=cfg.clearance, difficulty=0.5, noise_scale=0.9)
+        adr = ADRCurriculum(shapes, cfg.active_clearance_levels[0], cfg.clearance)
+        adr.phi.update(triangle=[0.9, 0.8], hexagon=[0.5, 0.3])
+        for curriculum, expected in ((adr, (adr.clearance_for("hexagon"), 0.5, 0.5)),
+                                     (None, (cfg.clearance, 0.5, 0.9))):
+            with self.subTest(curriculum=type(curriculum).__name__), tempfile.TemporaryDirectory() as directory:
+                runner = ContinuousRunner.__new__(ContinuousRunner)
+                runner.env = SimpleNamespace(groups=[group], advance_noise_curriculum=lambda: {},
+                                             noise_curriculum=curriculum, policy_steps=128, total_transitions=256)
+                runner.alg = SimpleNamespace(actor=torch.nn.Identity(), critic=torch.nn.Identity(),
+                                             learning_rate=0.001, save=lambda: {})
+                runner.output, runner.metadata = Path(directory), {"environment": asdict(cfg)}
+                runner.current_learning_iteration, runner.stop_requested, runner.last_saved = 1, False, None
+                runner.logger = SimpleNamespace(rewbuffer=[])
+                with patch.object(runner, "release_update_cache", return_value={}):
+                    runner.save(str(runner.output / "checkpoint.pt"))
+                progress = json.loads((runner.output / "heartbeat.json").read_text())
+                self.assertEqual(tuple(progress[k] for k in ("clearance", "difficulty", "noise_scale")), expected)
 
     def test_periodic_checkpoint_every_500_iterations_and_preserves_old_archives(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -274,41 +354,99 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         env.record_terminations(torch.zeros(7, dtype=torch.bool), terminal)
         self.assertEqual(env.termination_report()["shapes"]["square"], counts)
 
-    def test_finite_and_continuous_share_environment_config(self):
-        argv = ["train.py", "--initial-xy", "0.01", "--initial-z-min", "0.001",
-                "--initial-tilt-deg", "20", "--initial-yaw-deg", "20",
-                "--force-bias", "0.5", "--moment-bias", "0.01",
-                "--success-noise-curriculum", "--steps", "16"]
-        configs = []
-        for entry, extra in (("supervise", []), ("run_finite", ["--iterations", "1"])):
-            with (patch("sys.argv", argv + extra),
-                  patch(f"train.{entry}", side_effect=lambda args:
-                        configs.append(environment_config(args)))):
-                main()
-        self.assertEqual(configs[0], configs[1])
-        cfg = configs[0]
-        self.assertEqual(cfg.initial_xy, 0.01)
-        self.assertEqual(cfg.workspace_xy_radius_m, .035)
-        self.assertTrue(cfg.position_observation_delay)
-        self.assertTrue(cfg.inserted_load_cost)
-        self.assertEqual(cfg.initial_z_min, 0.001)
-        self.assertAlmostEqual(cfg.initial_tilt, np.deg2rad(20))
-        self.assertEqual(cfg.initial_tilt, cfg.initial_yaw)
-        self.assertEqual((cfg.force_bias, cfg.moment_bias), (0.5, 0.01))
-        self.assertEqual(cfg.wrench_bias_distribution, "uniform_magnitude")
+    def test_contract_wrench_bias_keys(self):
+        cfg = InsertionCfg(force_bias=0.5, moment_bias=0.01)
         noise = contract(cfg)["training_noise"]
         self.assertEqual(noise["force_bias_max_magnitude_n"], 0.5)
         self.assertEqual(noise["moment_bias_max_magnitude_nm"], 0.01)
         self.assertNotIn("force_bias_half_range_n", noise)
         legacy_noise = contract(replace(cfg, wrench_bias_distribution="per_axis"))["training_noise"]
         self.assertEqual(legacy_noise["force_bias_half_range_n"], 0.5)
-        self.assertEqual((cfg.noise_zero_steps, cfg.noise_full_steps), (1600, 12800))
-        self.assertTrue(cfg.noise_curriculum)
-        self.assertEqual(cfg.noise_curriculum_mode, "success")
+
+    def test_evaluation_per_env_quota_eliminates_survival_bias(self):
+        class BiasedDurationEnv:
+            def __init__(self, cfg, device):
+                del device
+                self.cfg = cfg
+                self.groups = [SimpleNamespace(shape="square", n=4, offset=torch.zeros(4, 3),
+                                               step_peak_contact=torch.zeros(4),
+                                               state=lambda: (torch.zeros(4, 3), torch.tensor([[1., 0, 0, 0]]*4), None, None),
+                                               minimum_peg_height_offset=lambda q: torch.zeros(4))]
+                self.num_envs = 4
+                self.max_episode_length = 20
+                self.steps = torch.zeros(4, dtype=torch.long)
+
+            def get_observations(self):
+                return TensorDict({"actor": torch.zeros(4, 13)}, [4])
+
+            def step(self, actions):
+                del actions
+                self.steps += 1
+                done = torch.tensor([True, True, bool(self.steps[2] >= 20), bool(self.steps[3] >= 20)])
+                reason = torch.tensor([1, 1, 4 if done[2] else 0, 4 if done[3] else 0])
+                length = self.steps.clone()
+                self.steps[done] = 0
+                terminal = {"reason": reason, "length": length, "target_depth_m": torch.full((4,), 0.015),
+                            "peak_force": torch.tensor([5., 5., 35., 10.]),
+                            "peak_moment": torch.tensor([0.1, 0.1, 0.5, 2.5])}
+                return self.get_observations(), torch.zeros(4), done, {"terminal": terminal}
+
+        class DummyActor:
+            def reset(self, dones=None):
+                del dones
+
+            def __call__(self, obs):
+                return torch.zeros(obs["actor"].shape[0], 6)
+
+        cfg = InsertionCfg(shapes=("square",), envs_per_shape=4, training=False, terminate_on_overload=True)
+        with patch("insertion.evaluation.InsertionEnv", BiasedDurationEnv):
+            rows = evaluate_condition(DummyActor(), cfg, "cpu", trials_per_shape=12)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(sum(r["success"] for r in rows), 6)
+
+    def test_rough_stage_ppo_preserves_smooth_ppo_invariants_and_contract_hidden_state(self):
+        from rsl_rl.storage import RolloutStorage
+        from insertion.ppo import SmoothPPO
+        from rough_surface.algorithm import RoughStagePPO
+
+        self.assertTrue(issubclass(RoughStagePPO, SmoothPPO))
+        obs = TensorDict({"actor": torch.randn(4, 13), "critic": torch.randn(4, 15)}, [4])
+        groups = {"actor": ["actor"], "critic": ["critic"]}
+        actor = RNNModel(obs, groups, "actor", 6, hidden_dims=(16,), rnn_type="gru",
+                         rnn_hidden_dim=16, rnn_num_layers=1, obs_normalization=True,
+                         distribution_cfg={"class_name": "HeteroscedasticGaussianDistribution", "init_std": 0.4})
+        critic = RNNModel(obs, groups, "critic", 1, hidden_dims=(16,), rnn_type="gru",
+                          rnn_hidden_dim=16, rnn_num_layers=1, obs_normalization=True)
+        storage = RolloutStorage("rl", 4, 4, obs, [6])
+        torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = True
+        alg = RoughStagePPO(actor, critic, storage, num_learning_epochs=1, num_mini_batches=2, smooth_coef=0.0)
+        # 构造算法即关闭 TF32，保证 rollout 与更新时的旧策略概率一致
+        self.assertFalse(torch.backends.cudnn.allow_tf32)
+        self.assertFalse(torch.backends.cuda.matmul.allow_tf32)
+        fake_env = SimpleNamespace(current_wedge_gate=lambda: torch.ones(4))
+        alg.attach_rough_escape(fake_env, escape_loss_coef=0.1, lift_target=5.5, lift_scale=10.0)
+        count_before = int(actor.obs_normalizer.count.item())
+        with torch.inference_mode():
+            for _ in range(4):
+                alg.act(obs)
+                alg.process_env_step(obs, torch.zeros(4), torch.zeros(4, dtype=torch.long), {})
+            # 采样期间观测归一化必须冻结
+            self.assertEqual(int(actor.obs_normalizer.count.item()), count_before)
+            alg.compute_returns(obs)
+        losses = alg.update()
+        self.assertGreater(losses["wedge_escape"], 0)
+        # 更新结束后合并整批观测归一化
+        self.assertEqual(int(actor.obs_normalizer.count.item()), count_before + 16)
+        custom_runner = runner_config(128)
+        custom_runner["actor"].update(rnn_num_layers=1, rnn_hidden_dim=256)
+        self.assertEqual(contract(InsertionCfg(), custom_runner)["hidden_state"], [1, "batch", 256])
+        self.assertEqual(contract(InsertionCfg())["hidden_state"], [1, "batch", 128])
 
     def test_sampler_handoff_cooldown_smoothing_and_curriculum_change(self):
-        cfg = InsertionCfg(envs_per_shape=512, noise_curriculum=True,
-                           noise_curriculum_mode="success", adaptive_sampling=True)
+        shapes = ("triangle", "pentagon", "hexagon", "l", "rectangle")
+        cfg = InsertionCfg(shapes=shapes, shape_randomization=True, envs_per_shape=512,
+                           clearance_curriculum=True, noise_curriculum=True,
+                           noise_curriculum_mode="adr", adaptive_sampling=True)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             metadata = {"environment": asdict(cfg), "simulation_devices": ["cuda:0", "cuda:1"]}
@@ -320,8 +458,8 @@ class RuntimeAndDistributedTests(unittest.TestCase):
                      "optimizer_state_dict": {}, "iter": 10,
                      "infos": {"noise_curriculum_state": curriculum}}
             torch.save(saved, output / "checkpoint.pt")
-            with (patch("train.registered_worker_pid", return_value=123),
-                  patch("train.os.kill") as kill):
+            with (patch("insertion.training.supervisor.registered_worker_pid", return_value=123),
+                  patch("insertion.training.supervisor.os.kill") as kill):
                 self.assertFalse(adapt_training_layout(output, 10))
                 self.assertFalse(adapt_training_layout(output, 39))
                 with self.assertLogs(level="WARNING"):
@@ -344,69 +482,64 @@ class RuntimeAndDistributedTests(unittest.TestCase):
                 state = json.loads((output / "config.json").read_text())["adaptive_sampling_state"]
                 for actual, expected in zip(state["failures"], (0.34, 0.24, 0.24, 0.24, 0.24)):
                     self.assertAlmostEqual(actual, expected)
+                # 不足 10% 的调整只记录失败率，不重启
+                current = tuple(json.loads((output / "config.json").read_text())["environment"]["shape_env_counts"])
+                curriculum["windows"] = {
+                    s: [True] * n + [False] * (1000-n)
+                    for s, n in zip(cfg.shapes, (500, 760, 760, 760, 760), strict=True)}
+                torch.save(saved, output / "checkpoint.pt")
+                self.assertFalse(adapt_training_layout(output, 100))
+                updated = json.loads((output / "config.json").read_text())
+                self.assertEqual(tuple(updated["environment"]["shape_env_counts"]), current)
+                self.assertNotEqual(adaptive_environment_counts(current, updated[
+                    "adaptive_sampling_state"]["failures"], 2), current)
                 curriculum["level"] = 5
                 for values in curriculum["windows"].values():
                     values.clear()
                 torch.save(saved, output / "checkpoint.pt")
-                self.assertFalse(adapt_training_layout(output, 100))
-                state = json.loads((output / "config.json").read_text())["adaptive_sampling_state"]
-                self.assertEqual(state, {"level": 5, "iteration": 100})
                 self.assertFalse(adapt_training_layout(output, 130))
                 state = json.loads((output / "config.json").read_text())["adaptive_sampling_state"]
-                self.assertEqual(state["iteration"], 130)
+                self.assertEqual(state, {"level": 5, "iteration": 130})
+                self.assertFalse(adapt_training_layout(output, 160))
+                state = json.loads((output / "config.json").read_text())["adaptive_sampling_state"]
+                self.assertEqual(state["iteration"], 160)
                 self.assertEqual(kill.call_count, 2)
 
-    def test_changed_sensor_bias_retains_level_but_invalidates_old_windows(self):
-        cfg = InsertionCfg(noise_curriculum=True, noise_curriculum_mode="success",
-                           force_bias=0.5, moment_bias=0.01)
-        curriculum = SuccessNoiseCurriculum(cfg.shapes)
-        old = {"level": 4, "windows": {s: [True] * 999 for s in cfg.shapes}}
-        env = SimpleNamespace(noise_curriculum=curriculum, curriculum_pending=[1], groups=[])
-        saved = {"infos": {"progress": {"policy_steps": 20},
-                          "environment": {**asdict(cfg), "force_bias": 0., "moment_bias": 0.},
-                          "noise_curriculum_state": old}}
-        del saved["infos"]["environment"]["force_bias"]
-        del saved["infos"]["environment"]["moment_bias"]
+    def test_adr_resume_discards_boundary_counts_only_when_environment_changes(self):
+        shape = "triangle"
+        cfg = InsertionCfg(shapes=(shape,), shape_randomization=True, clearance_curriculum=True,
+                           noise_curriculum=True, noise_curriculum_mode="adr")
+        curriculum = ADRCurriculum(cfg.shapes, cfg.active_clearance_levels[0], cfg.active_clearance_levels[-1])
+        curriculum.phi[shape] = [0.5, 0.5]
+        successes = [True] * (curriculum.boundary_episodes - 1)
+        curriculum.update({shape: successes}, {shape: (successes, successes)})
+        env = SimpleNamespace(noise_curriculum=curriculum, curriculum_pending=[], groups=[])
+        history = curriculum.state_dict()
+        saved = {"infos": {"progress": {"policy_steps": 128}, "environment": asdict(cfg),
+                           "noise_curriculum_state": history}}
+        restore_environment_progress(env, cfg, saved, 0)
+        self.assertEqual(curriculum.state_dict(), history)
+        # 只改并行布局与随机种子时保留旧回合统计
+        relaid = replace(cfg, envs_per_shape=cfg.envs_per_shape * 2, seed=cfg.seed + 1, physics_cuda_graph=True)
+        restore_environment_progress(env, relaid, saved, 0)
+        self.assertEqual(curriculum.state_dict(), history)
         with self.assertLogs(level="WARNING"):
-            restore_environment_progress(env, cfg, saved, 0)
-        self.assertEqual(curriculum.level, 4)
-        self.assertTrue(all(not w for w in curriculum.windows.values()))
-        self.assertEqual(env.curriculum_pending, [])
-        saved["infos"]["environment"] = asdict(cfg)
-        restore_environment_progress(env, cfg, saved, 1)
-        self.assertTrue(all(len(w) == 999 for w in curriculum.windows.values()))
-        for key, value in (("initial_xy", 0.01), ("initial_tilt", 0.35),
-                           ("initial_yaw", 0.35), ("initial_z_min", 0.001),
-                           ("initial_z_max", 0.025), ("initial_plane_margin", 0.001),
-                           ("moment_noise", 0.001),
-                           ("stiction_force", 0.0), ("stiction_moment", 0.0),
-                           ("wall_friction_force", 0.0), ("action_cost_cap", 1.0),
-                           ("xy_outer_cost_weight", 0.0),
-                           ("load_cost_cap", 1.0), ("terminate_on_overload", True),
-                           ("success_hold_steps", 6),
-                           ("position_observation_delay", False), ("inserted_load_cost", False),
-                           ("inserted_load_depth_m", .006),
-                           ("workspace_xy_radius_m", .04), ("plate_outer_radius_m", 0.),
-                           ("wrench_bias_distribution", "per_axis"),
-                           ("wrench_hysteresis_fraction", 0.),
-                           ("success_opening_required", False),
-                           ("target_lowpass", True), ("stiction_force_z", 3.0)):
-            changed = InsertionCfg.from_checkpoint({**asdict(cfg), key: value})
-            with self.assertLogs(level="WARNING"):
-                restore_environment_progress(env, changed, saved, 2)
-            self.assertEqual(curriculum.level, 4)
-            self.assertTrue(all(not w for w in curriculum.windows.values()))
-        del saved["infos"]["environment"]["initial_z_min"]
-        restore_environment_progress(env, cfg, saved, 3)
-        self.assertTrue(all(len(w) == 999 for w in curriculum.windows.values()))
+            restore_environment_progress(env, replace(cfg, episode_seconds=cfg.episode_seconds / 2), saved, 1)
+        self.assertEqual(curriculum.phi, history["phi"])
+        self.assertFalse(curriculum.windows[shape])
+        self.assertEqual(curriculum.boundary[shape], [[0, 0], [0, 0]])
+        self.assertFalse(curriculum.update({shape: [False, False]}, {shape: ([False], [False])}))
+        self.assertEqual(curriculum.boundary[shape], [[0, 1], [0, 1]])
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_biased_nonuniform_ppo_checkpoint_resume(self):
         torch.set_num_threads(1)
-        cfg = InsertionCfg(envs_per_shape=4, shape_env_counts=(6, 4, 4, 4, 2),
+        shapes = ("triangle", "pentagon", "hexagon", "l", "rectangle")
+        cfg = InsertionCfg(shapes=shapes, shape_randomization=True,
+                           envs_per_shape=4, shape_env_counts=(6, 4, 4, 4, 2),
                            episode_seconds=0.08, force_bias=0.5, moment_bias=0.01,
                            clearance_curriculum=True, noise_curriculum=True,
-                           noise_curriculum_mode="success", adaptive_sampling=True,
+                           noise_curriculum_mode="adr", adaptive_sampling=True,
                            physics_cuda_graph=True, observation_cuda_graph=True)
         config = runner_config(4)
         config["save_interval"] = 1
@@ -416,13 +549,14 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             output = Path(directory)
             atomic_json(output / "config.json", metadata)
             runner = ContinuousRunner(InsertionEnv(cfg, "cuda:0"), config, output, metadata)
-            runner.env.noise_curriculum.level = 14
+            for s in shapes:
+                runner.env.noise_curriculum.phi[s] = [0.6, 0.5]
             runner.learn(1)
             saved = torch.load(output / "checkpoint.pt", weights_only=True, map_location="cpu")
             self.assertTrue(saved["optimizer_state_dict"]["state"])
             resumed = ContinuousRunner(InsertionEnv(cfg, "cuda:0"), config, output, metadata)
             resume_training(resumed, cfg, 1)
-            self.assertEqual(resumed.env.noise_curriculum.level, 14)
+            self.assertEqual(resumed.env.noise_curriculum.phi["triangle"], [0.6, 0.5])
             self.assertEqual(resumed.env.num_envs, 20)
             self.assertTrue(all(bool(g.wrench_bias.abs().sum()) for g in resumed.env.groups))
             for name, value in resumed.alg.actor.state_dict().items():
@@ -448,6 +582,49 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             metadata["environment"]["shape_env_counts"] = [11, 9, 8, 8, 4]
             with self.assertRaises(ValueError):
                 validate_layout(metadata, "cuda:0")
+
+    def test_ppo_batches_use_per_rank_environment_counts(self):
+        cfg = InsertionCfg(shapes=("triangle", "hexagon"), envs_per_shape=24, shape_env_counts=(14, 34))
+        runner = runner_config(4)
+        runner["algorithm"]["num_mini_batches"] = 16
+        metadata = {"environment": asdict(cfg), "runner": runner, "simulation_devices": ["cuda:0", "cuda:1"]}
+        validate_training_layout(metadata, "cuda:0")  # One PPO rank collects all 48 environments.
+        with patch("torch.cuda.device_count", return_value=2):
+            with self.assertRaisesRegex(ValueError, "24 environments per PPO rank.*num_mini_batches=16"):
+                validate_layout(metadata, "cuda:0")
+            metadata["environment"] = asdict(replace(cfg, envs_per_shape=32, shape_env_counts=(18, 46)))
+            self.assertEqual(validate_layout(metadata, "cuda:0"), 2)
+            metadata["environment"] = asdict(replace(cfg, envs_per_shape=18, shape_env_counts=(16, 20)))
+            runner["algorithm"]["num_mini_batches"] = 3
+            self.assertEqual(validate_layout(metadata, "cuda:0"), 2)
+        runner["algorithm"]["num_mini_batches"] = 0
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            validate_training_layout(metadata, "cuda:0")
+        # Feed-forward PPO partitions transitions across rollout steps.
+        metadata["environment"] = asdict(InsertionCfg(shapes=("triangle",), envs_per_shape=24))
+        runner["algorithm"]["num_mini_batches"] = 16
+        for model in ("actor", "critic"):
+            runner[model]["class_name"] = "MLPModel"
+        validate_training_layout(metadata, "cuda:0")
+
+    def test_invalid_batch_counts_rejected_before_prepare_or_resize(self):
+        from search_prior.train_search import main as search_main
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "search"
+            args = ["train_search.py", "--gpus", "2", "--mini-batches", "16",
+                    "--prepare-only", "--output", str(output), "--envs-per-shape"]
+            with (patch("sys.argv", args + ["8"]),
+                  self.assertRaisesRegex(ValueError, "24 environments per PPO rank.*num_mini_batches=16")):
+                search_main()
+            self.assertFalse(output.exists())
+            with patch("sys.argv", args + ["16"]):
+                search_main()
+            config = (output / "config.json").read_bytes()
+            with (patch("torch.cuda.device_count", return_value=2), patch("insertion.training.supervisor.registered_worker_pid") as pid,
+                  self.assertRaisesRegex(ValueError, "24 environments per PPO rank.*num_mini_batches=16")):
+                resize_training(output, 8)
+            pid.assert_not_called()
+            self.assertEqual(config, (output / "config.json").read_bytes())
 
     def test_update_cache_released_once_per_simulation_device(self):
         runner = ContinuousRunner.__new__(ContinuousRunner)
@@ -479,12 +656,42 @@ class RuntimeAndDistributedTests(unittest.TestCase):
                 recovered = load_recovery_checkpoint(output, "cpu")
             self.assertEqual(recovered["iter"], 7)
 
+    def test_serial_resume_retries_interrupted_checkpoint_recovery(self):
+        cfg = InsertionCfg()
+        env = SimpleNamespace(device="cpu", groups=[], noise_curriculum=None)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            runner = SimpleNamespace(env=env, output=output, alg=Mock(), current_learning_iteration=0)
+            saved = {"actor_state_dict": {}, "critic_state_dict": {}, "optimizer_state_dict": {},
+                     "iter": 7, "infos": {"environment": asdict(cfg), "progress": {"policy_steps": 128}}}
+            torch.save(saved, output / "previous.pt")
+            checkpoint = output / "checkpoint.pt"
+            checkpoint.write_bytes(b"truncated")
+            replace_path = Path.replace
+
+            def interrupted_replace(source, target):
+                if target == checkpoint:
+                    raise OSError("interrupted while installing recovery checkpoint")
+                return replace_path(source, target)
+
+            with (patch.object(Path, "replace", interrupted_replace), self.assertLogs(level="WARNING"),
+                  self.assertRaises(OSError)):
+                resume_training(runner, cfg, 1)
+            self.assertFalse(checkpoint.exists())
+            self.assertEqual((output / "rejected_checkpoint.pt").read_bytes(), b"truncated")
+            with self.assertLogs(level="WARNING"):
+                resume_training(runner, cfg, 2)
+            runner.alg.load.assert_called_once_with(saved, None, True)
+            self.assertEqual((runner.current_learning_iteration, env.policy_steps), (8, 128))
+            self.assertEqual(torch.load(checkpoint, weights_only=True)["iter"], 7)
+
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA GPUs")
     def test_distributed_training_and_checkpoint_roundtrip(self):
         torch.set_num_threads(1)
-        cfg = InsertionCfg(envs_per_shape=8, episode_seconds=0.08,
+        cfg = InsertionCfg(shapes=("triangle", "pentagon", "hexagon", "l", "rectangle"),
+                           shape_randomization=True, envs_per_shape=8, episode_seconds=0.08,
                            clearance_curriculum=True, noise_curriculum=True,
-                           noise_curriculum_mode="success",
+                           noise_curriculum_mode="adr",
                            physics_cuda_graph=True, observation_cuda_graph=True)
         config = runner_config(4)
         config["save_interval"] = 1
