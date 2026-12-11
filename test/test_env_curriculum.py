@@ -98,6 +98,25 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         self.assertEqual(list(curriculum.windows["square"]), [True, False])
         self.assertEqual(float(logs["curriculum/boundary_success/noise/square"]), 0.5)
 
+        # 不计入项（如 hard_start，eligible=0）须按首回合正常结算、不阻塞整队，且不计入 ADR 统计
+        curriculum2 = ADRCurriculum(("square",), 0.002, 0.0001)
+        env2: Any = SimpleNamespace(
+            noise_curriculum=curriculum2, curriculum_pending=[], groups=[],
+            curriculum_cohort=None, curriculum_cohort_seen=None, curriculum_cohort_armed=None)
+        batch = torch.zeros(300, 5)
+        batch[:, 1] = 1
+        batch[:250, 2] = 1
+        batch[:250, 3] = 1
+        batch[:250, 4] = 1
+        # 后 50 个环境模拟 hard_start (eligible=0) 且失败：不能阻塞结算，也不能把边界成功率拉低到 250/300
+        batch[250:, 3] = 0
+        batch[250:, 4] = 1
+        env2.curriculum_pending.append(batch)
+        logs2 = InsertionEnv.advance_noise_curriculum(env2)
+        self.assertEqual(len(curriculum2.windows["square"]), 250)
+        self.assertAlmostEqual(float(logs2["curriculum/boundary_success/noise/square"]), 1.0)
+        self.assertAlmostEqual(curriculum2.phi["square"][0], 0.05)
+
     def test_adr_cohort_logs_boundary_success_per_dimension(self):
         env: Any = SimpleNamespace(
             noise_curriculum=ADRCurriculum(("square",), 0.002, 0.0001), curriculum_pending=[], groups=[],
@@ -718,6 +737,19 @@ class RewardAndCurriculumUnitTests(unittest.TestCase):
         restored = ADRCurriculum(("square", "triangle"), 0.002, 0.0001)
         restored.load_state_dict(curriculum.state_dict())
         self.assertEqual(restored.state_dict(), curriculum.state_dict())
+        # 支持从多形状检查点热恢复到子集形状（如移除五边形）
+        subset = ADRCurriculum(("square",), 0.002, 0.0001)
+        subset.load_state_dict(curriculum.state_dict())
+        self.assertEqual(subset.phi, {"square": [1., 1.]})
+        self.assertEqual(subset.floor, {"square": [1., 0.95]})
+        # dual 的 target_opening_contains 必须排除中间诱饵槽
+        g_dual = geometry("dual", 0.0005, randomized=True)
+        geo_dual = g_dual.definition.prepare(g_dual, "cpu")
+        p_dual = torch.tensor([[*g_dual.definition.nominal_params(g_dual), 0.0005]])
+        pts = torch.tensor([[[0.0, 0.0], [float(p_dual[0, 2]), 0.0], [-float(p_dual[0, 2]), 0.0]]])
+        self.assertEqual(g_dual.definition.opening_contains(geo_dual, p_dual, pts)[0].tolist(), [True, True, True])
+        self.assertEqual(g_dual.definition.target_opening_contains(geo_dual, p_dual, pts)[0].tolist(),
+                         [False, True, True])
         # 兼容旧版单标量 φ ∈ [0, 2] 检查点
         legacy = ADRCurriculum(("square", "triangle"), 0.002, 0.0001)
         legacy.load_state_dict({
@@ -792,8 +824,9 @@ class BatchedEnvIntegrationTests(unittest.TestCase):
         group.noise_scale = 0.5
         group.reset(torch.arange(group.n, device=self.device))
         before = group.wrench_bias.clone()
-        self.assertTrue(bool((before[:, :3].norm(dim=-1) <= 0.25).all()))
-        self.assertTrue(bool((before[:, 3:].norm(dim=-1) <= 0.005).all()))
+        self.assertTrue(bool((before[:, :3].norm(dim=-1) <= 0.25 + 1e-6).all()))
+        # 传感器系力零偏经 r_st 伴随变换贡献尖端耦合力矩，总幅值受 1.5 * moment_bias * scale 限幅
+        self.assertTrue(bool((before[:, 3:].norm(dim=-1) <= 0.0075 + 1e-6).all()))
         self.assertGreater(float(before.abs().sum()), 0.)
         actor, critic = group.observations()
         torch.testing.assert_close(actor[:, -6:], group.wrench + before)

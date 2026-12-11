@@ -148,23 +148,27 @@ class ADRCurriculum:
 
     def load_state_dict(self, state: dict) -> None:
         has_floor = "floor" in state
-        if (set(state.get("phi", ())) != set(self.phi)
-                or (has_floor and set(state["floor"]) != set(self.phi))
-                or any(len(phi) != 2 or not all(0 <= p <= (self.limit if has_floor else 2.0) for p in phi)
-                       for phi in state["phi"].values())
-                or (has_floor and any(len(f) != 2 or not all(0 <= f[d] <= state["phi"][s][d] for d in range(2))
-                                      for s, f in state["floor"].items()))
-                or set(state.get("boundary", ())) != set(self.boundary)
-                or ("overall" in state and set(state["overall"]) != set(self.overall))
-                or set(state.get("windows", ())) != set(self.windows)):
+        active = set(self.phi)
+        if (not active <= set(state.get("phi", ()))
+                or (has_floor and not active <= set(state["floor"]))
+                or any(len(state["phi"][s]) != 2
+                       or not all(0 <= p <= (self.limit if has_floor else 2.0) for p in state["phi"][s])
+                       for s in self.phi)
+                or (has_floor and any(len(state["floor"][s]) != 2
+                                      or not all(0 <= state["floor"][s][d] <= state["phi"][s][d] for d in range(2))
+                                      for s in self.phi))
+                or not active <= set(state.get("boundary", ()))
+                or ("overall" in state and not active <= set(state["overall"]))
+                or not active <= set(state.get("windows", ()))):
             raise ValueError("invalid ADR curriculum checkpoint")
-        for values in state["windows"].values():
+        for s in self.phi:
+            values = state["windows"][s]
             if len(values) > self.window_size or any(type(value) is not bool for value in values):
                 raise ValueError("invalid curriculum outcome window")
         self.load_levels(state)
-        self.boundary = {shape: [[int(s), int(n)] for s, n in stats] for shape, stats in state["boundary"].items()}
-        self.overall = ({shape: [[int(s), int(n)] for s, n in stats] for shape, stats in state["overall"].items()}
+        self.boundary = {shape: [[int(s), int(n)] for s, n in state["boundary"][shape]] for shape in self.phi}
+        self.overall = ({shape: [[int(s), int(n)] for s, n in state["overall"][shape]] for shape in self.phi}
                         if "overall" in state else {shape: [[0, 0], [0, 0]] for shape in self.phi})
-        for shape, values in state["windows"].items():
+        for shape in self.phi:
             self.windows[shape].clear()
-            self.windows[shape].extend(values)
+            self.windows[shape].extend(state["windows"][shape])

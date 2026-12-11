@@ -257,6 +257,16 @@ priv_s2 第 200 轮确定性评估（位置/转角误差，运动中/静止，�
     2. **P0-2 `smooth_loss` 噪声未按 `F_ref` 缩放**：`insertion/env/vector_env.py` 与 `insertion/ppo/smooth_ppo.py` 新增 `wrench_scale`（`[F_ref×3, M_ref×3]`），将平滑正则微扰同步缩放到无量纲观测空间，并用 `torch.where(scale > 0, ...)` 防护 RNN 补零步 `inf * 0 = NaN`。
     3. **P0-3 / P1 / P2 修复**：`sensor_bias(q)` 补齐竖直去皮差分；重置时力延迟历史初始化为 `sensor_bias(q)` 而非 0；`hard_start` 排除在 ADR `eligible` 外；`ObservationEncoder` 补齐 $q_w = 0$ 四分量字典序符号不变性；`SmoothPPO.load` 支持拆分/未拆分对称互转；`PlantGroup.load_force` 增加 `opening_contains` 门控；`export_policy.py` 修复 gSDE `--prune-std`、物理工作空间检查（允许导纳虚拟目标超前裕度）及 `orientation_cost=0` 下 H3 门控。
   - **早期验证（v2 仅跑至 iter 205，`noise_scale≈0.25`）**：H1/H2 架构保证通过；H3 全部 96 组 10–40° 姿态已 `sign_ok=True, max_over=0.0°, max_fin=3.6°`（Bug-1 终态 **`2.6°`**）；`F_ref=5 N / 15 N` 下全部 ±1.5 N / ±0.2 N·m 零偏均 `< 2 mm`（0/60 上抬）。
+  - **2026-12-11 `v2`（本地 iter 4268）vs `noshape`（远端 iter 3234，已停机）对照复盘**：
+    - **课程进度**：同轮次下 `v2` 全面快于 `noshape`（iter 4268：`l` 已达 `0.157 mm`，`hexagon/pentagon` `d=0.85`，另 3 形状 `d=0.75 / 0.18–0.21 mm`；`noshape` iter 3100：`hex` `d=0.70 / 0.285 mm`、`l` `0.246 mm`）；两路 `dual` 均卡在 `0.520 mm`（`v2` 自 iter 2057 起停滞 2200+ 轮，全局 `group.difficulty = min(d_hi)` 被 `dual` 锁死在 `0.55`，导致其余 5 形状实际从未练过 `F_ref=3 N`、`10 N` 孔壁摩擦与 `15–25°` 大倾角）。
+    - **行为与 OOD 差异**：`noshape` 去掉位置/姿态整形后学会了更自由的“卡住抬起重插”，`overload_penalty` 仅本地一半（`-0.0076` vs `-0.0148`），`hard_start` 成功率高 10.7 个百分点（`84.3%` vs `73.6%`）；但失去高空状态锚后，**H4 力矩零偏飞离（Bug-2）严重复发**（`F_ref=5 N` 下 `Mx=+0.20` 飞 `+239.8 mm`，`3 N` 下飞 `+522.2 mm`；同期 `v2` 在 `5 N / 15 N` 全轴 `0.0 mm`，`3 N` 仅 `+1.1 / +6.7 mm`）。两路在 H4 向上力零偏 `Fz ≥ 0.30 F_ref`（如 `3 N` 下 `+1.0/+1.5 N`）均飞离（主因是 `difficulty=0.55` 下 `F_ref=3 N` 从未采样，训练中归一化 $+F_z > 0.25$ 占比 $<0.1\%$）；两路在 H3 均自发学出空中先斜探 `16–18°`、近板回正至 `6.6–8.5°`。
+    - **结论**：远端 `six_adm_sim2real_v2_noshape_20261210` 于 2026-12-11 09:28 优雅停机于 **iter 3234**（`exit_code=0`，检查点保留）。完全置零 `pos/ori` 不可取，但应保留近板自由“抬起重试”空间（仅对高空离板过远加软/硬封顶），并修正 `dual` 诱饵槽奖励与按形状独立 `difficulty`。
+  - **2026-12-11 `v3` 升级与双机从零对照（commit `6b92adf` / `2f94ec3` / `96075c6` / `64b3b46`）**：
+    - 改动汇总：去掉五边形保留 5 形状（`triangle, hexagon, l, rectangle, dual` × `4928` = `24,640` 环境）、按形状独立 `group.difficulty`、修复 `dual` 中间诱饵槽奖励/阶段漏洞、启用 `surface_z_free_m=0.010` + `z_outer_cost_weight=0.4`（近板 10 mm 自由抬起重插 + 高空单边拉回）、`stagnation_cost_per_second=2.5`（`v_th=2.5 mm/s, τ=0.7 s`）、全幅 `F_ref ∈ [max(F_wall, 3), 15] N`、腕部传感器系球面零偏伴随变换（$r_{st}\times F_s$），以及修复 ADR `seen.all()` 被 `hard_start` 尾部拖慢 2× 的问题（结算时按 `eligible` 过滤，刷新周期恢复 ~7 轮）。
+    - 本地 `six_adm_sim2real_v2_20261210` 在 iter 4594 热切换新域后受 4600 轮旧惯性与下限学习率 `1e-5` 拖累回血偏慢，于 2026-12-11 13:31 优雅停机于 **iter 5148**；
+    - 改为双机全新 **v3 从零对照**（物理/奖励/5×4928 布局完全一致）：
+      1. 远端 2×3090：`six_adm_sim2real_v3_scratch_20261211`（纯 GRU，`mini_batches=16`，`~21.2 s/it`；iter 233 时 4/5 形状达 `d=0.25`，`dual 78.4%` 与其他形状齐头并进）；
+      2. 本地 2×4090：`six_adm_spatial_sim2real_v3_20261211`（**空间记忆 `--spatial-memory`**，`height_coef=0.5`，`mini_batches=32`，`~18.1 s/it`，显存 `14.5/24 GiB`）。
 
 ## PiPER-X 整臂插入（`--actuator piper_x`，baseline 结构，稠密奖励，8 s，从零训练）
 

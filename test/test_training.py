@@ -615,20 +615,21 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         validate_training_layout(metadata, "cuda:0")
 
     def test_invalid_batch_counts_rejected_before_prepare_or_resize(self):
-        from search_prior.train_search import main as search_main
+        from search_prior.train_search import SEARCH_SHAPES, main as search_main
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "search"
             args = ["train_search.py", "--gpus", "2", "--mini-batches", "16",
                     "--prepare-only", "--output", str(output), "--envs-per-shape"]
+            per_rank = len(SEARCH_SHAPES) * 8 // 2
             with (patch("sys.argv", args + ["8"]),
-                  self.assertRaisesRegex(ValueError, "24 environments per PPO rank.*num_mini_batches=16")):
+                  self.assertRaisesRegex(ValueError, f"{per_rank} environments per PPO rank.*num_mini_batches=16")):
                 search_main()
             self.assertFalse(output.exists())
-            with patch("sys.argv", args + ["16"]):
+            with patch("sys.argv", args + ["32"]):
                 search_main()
             config = (output / "config.json").read_bytes()
             with (patch("torch.cuda.device_count", return_value=2), patch("insertion.training.supervisor.registered_worker_pid") as pid,
-                  self.assertRaisesRegex(ValueError, "24 environments per PPO rank.*num_mini_batches=16")):
+                  self.assertRaisesRegex(ValueError, f"{per_rank} environments per PPO rank.*num_mini_batches=16")):
                 resize_training(output, 8)
             pid.assert_not_called()
             self.assertEqual(config, (output / "config.json").read_bytes())

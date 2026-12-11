@@ -161,6 +161,11 @@ class InsertionShape(ABC):
         """points_xy (n, M, 2) 是否位于任一孔口内，返回 (n, M)"""
         return points_in_polygons(points_xy, geo.hole.expand(params.shape[0], -1, -1))
 
+    def target_opening_contains(self, geo: PreparedGeometry, params: torch.Tensor,
+                                points_xy: torch.Tensor) -> torch.Tensor:
+        """points_xy (n, M, 2) 是否位于真实目标开口内（排除诱饵槽，默认同 opening_contains）"""
+        return self.opening_contains(geo, params, points_xy)
+
     def inserted(self, geo: PreparedGeometry, params: torch.Tensor, tip: torch.Tensor,
                  q: torch.Tensor) -> torch.Tensor:
         """成功判定的水平条件：插头位于目标孔内"""

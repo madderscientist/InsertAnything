@@ -84,6 +84,8 @@ def adapt_training_layout(output: Path, iteration: int) -> bool:
         return False
     failures = [1-sum(windows[s])/len(windows[s]) for s in cfg.shapes]
     previous = state.get("failures", failures)
+    if len(previous) != len(failures):
+        previous = failures
     smoothed = [0.8*a+0.2*b for a, b in zip(previous, failures, strict=True)]
     unit = len(metadata.get("simulation_devices", ["cuda:0"]))
     counts = adaptive_environment_counts(cfg.environment_counts, smoothed, unit)

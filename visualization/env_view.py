@@ -77,7 +77,7 @@ def run_env_interactive(args: argparse.Namespace) -> None:
     curriculum = probe_env.noise_curriculum
     default_clearance = (curriculum.clearance_for(probe_env.groups[0].shape) if curriculum is not None
                          else base.clearance)*1000
-    default_difficulty = curriculum.difficulty if curriculum is not None else 1.
+    default_difficulty = curriculum.scale_for(probe_env.groups[0].shape) if curriculum is not None else 1.
     curriculum_noise = None if curriculum is None else curriculum.scale_for(probe_env.groups[0].shape)
     default_noise = probe_env.groups[0].noise_scale if curriculum_noise is None else curriculum_noise
     mm = lambda value: round(value*1000/base.scale, 2)

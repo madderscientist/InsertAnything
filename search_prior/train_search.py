@@ -32,13 +32,13 @@ from insertion.model import (
 from insertion.ppo import DEFAULT_ACTOR_MIN_LR
 from insertion.training import atomic_json, supervise, validate_ppo_batch_layout
 
-SEARCH_SHAPES = ("triangle", "pentagon", "hexagon", "l", "rectangle", "dual")
+SEARCH_SHAPES = ("triangle", "hexagon", "l", "rectangle", "dual")
 # 三路训练共享对象域（本地 baseline 六弹簧、云端空间记忆六弹簧、远程 PiPER-X 共用）：
-# 1) 10 N 孔壁摩擦 + 参考力 F_ref ∈ [max(F_wall, 3), 15] N 归一化与联动奖励；
-# 2) 力传感器 3D 软死区 0.5 N / 0.03 N·m + 2% 滞回 + 1.5 N / 0.20 N·m 常值零偏 + 0.75 N / 0.10 N·m 姿态相关重力补偿残差；
+# 1) 10 N 孔壁摩擦 + 参考力 F_ref ∈ [max(F_wall, 3), 15] N 全幅归一化与联动奖励；
+# 2) 力传感器 3D 软死区 0.5 N / 0.03 N·m + 2% 滞回 + 腕部传感器系球面 1.5 N / 0.20 N·m 零偏 + 0.75 N / 0.10 N·m 姿态相关重力补偿残差；
 # 3) 真机级闭环延迟（反馈 10–22 ms，目标 0–15 ms）与导纳内环刚度随机化（600–1000 N/m, 15–30 N·m/rad）；
-# 4) 宽初态覆盖（z 50/50 混合 [1,10]/[10,45] mm，倾角每轴 ±25° 角落最大 35.4°，偏航 ±25°，逃逸 45°），随统一 ADR 难度课程同步推进；
-# 5) 0.6 s 稳态保持（30 步）、8 s 回合与 15% 困难状态重置。
+# 4) 宽初态覆盖（z 50/50 混合 [1,10]/[10,45] mm，倾角每轴 ±25° 角落最大 35.4°，偏航 ±25°，逃逸 45°），按形状独立 ADR 难度同步推进；
+# 5) 板面上方 0–10 mm 免深度罚（允许卡阻/假槽抬起重插），高于 10 mm 强单边拉回防飞天；0.6 s 稳态保持（30 步）、8 s 回合与 15% 困难状态重置。
 SHARED_DELAY_AND_INNER = dict(
     impedance_delay_ms=(10, 22), target_delay_ms=(0, 15),
     piper_admittance_inner_stiffness=(600.0, 1000.0, 15.0, 30.0),
@@ -48,14 +48,15 @@ MAIN_EARLY_DOMAIN = dict(
     wall_friction_force=10.0,
     wrench_reference_force_min_n=3.0, wrench_reference_force_max_n=15.0,
     force_deadzone=0.5, moment_deadzone=0.03, wrench_hysteresis_fraction=0.02,
-    force_bias=1.5, moment_bias=0.20,
+    force_bias=1.5, moment_bias=0.20, wrench_bias_distribution="uniform_magnitude",
     gravity_residual_force_n=0.75, gravity_residual_moment_nm=0.10,
     hard_state_reset_probability=0.15, success_hold_steps=30,
     initial_z_min=0.001, initial_z_max=0.045, initial_z_near_max_m=0.010,
     initial_plane_margin=0.001, workspace_z_max_m=0.070,
     initial_tilt=math.radians(25), initial_yaw=math.radians(25),
     escape_tilt_deg=45.0,
-    orientation_free_air_weight=0.15, orientation_far_weight=0.5, z_outer_cost_weight=0.3,
+    surface_z_free_m=0.010,
+    orientation_free_air_weight=0.15, orientation_far_weight=0.5, z_outer_cost_weight=0.4,
     position_bias=0.002, moment_noise=0.001, grasp_position_error=0.00125,
     rotation_bias=math.radians(1.0),
 )
@@ -85,11 +86,13 @@ def search_config(args: argparse.Namespace) -> InsertionCfg:
         override = SIX_SPRING_STICTION
     return replace(
         InsertionCfg(), **{**MAIN_EARLY_DOMAIN, **override}, actuator=actuator,
-        # 奖励权重沿用验证过的 search-8s-load，另加防入孔硬拧与防向上暴抬软约束（不限制向下压入 -dp_z）
+        # 奖励权重沿用验证过的 search-8s-load，另加防入孔硬拧、防向上暴抬与卡阻停滞惩罚（不限制向下压入 -dp_z）
         action_change_cost_per_second=0.2, free_air_action_change_cost_per_second=0.6,
         inserted_action_cost_per_second=0.4, excess_action_cost_per_second=0.5,
-        # 停滞惩罚只在板面受阻时触发，空中漂移可规避，从零训练会退化为远离板面游荡
-        stagnation_cost_per_second=0.0,
+        # 停滞惩罚：0.7 s 滑窗净推进 < 2.5 mm/s 时连续扣分（已到目标深度保持期免罚），配合 10 mm 自由抬升区迫使卡死状态抬起重插
+        stagnation_cost_per_second=2.5,
+        stagnation_speed_threshold_mps=0.0025,
+        stagnation_window_seconds=0.7,
         # 线性变化成本压不住悬空大幅跳变，低阻尼下激起持续振荡
         free_air_action_change_squared=True,
         # 持续力/力矩随 F_ref 缩放（4.0 / 4.0）；去掉 load_rate_penalty 避免压制贴板摸索（重砸由 30 N 过载罚兜底）

@@ -71,7 +71,8 @@ class InsertionEnv(VecEnv):
     def apply_curriculum(self, group: PlantGroup) -> None:
         curriculum = self.noise_curriculum
         assert curriculum is not None
-        group.difficulty = curriculum.difficulty
+        # 按形状独立应用难度与噪声上限，避免最慢形状拖死其余形状的动力学域
+        group.difficulty = curriculum.scale_for(group.shape)
         group.noise_scale = curriculum.scale_for(group.shape)
         group.noise_floor = curriculum.noise_floor_for(group.shape)
         group.clearance_max = curriculum.clearance_ceiling_for(group.shape)
@@ -97,10 +98,11 @@ class InsertionEnv(VecEnv):
         seen = self.curriculum_cohort_seen
         armed = self.curriculum_cohort_armed
         assert seen is not None and armed is not None
-        # 每个环境只计入队列开始后才开始的首个回合，避免长失败回合被按时长加权采样
+        # 每个环境只计入队列开始后才开始的首个回合，避免长失败回合被按时长加权采样；
+        # 首个完整回合为不计入项（如 hard_start）同样标记已结算，避免 2.4 万环境干等极端尾部，结算时按 eligible 过滤
         for batch in batches:
             done = batch[:, 1].bool()
-            selected = done & batch[:, 3].bool() & armed & ~seen
+            selected = done & armed & ~seen
             cohort[selected] = batch[selected]
             seen |= selected
             armed |= done
@@ -114,7 +116,7 @@ class InsertionEnv(VecEnv):
             completed = outcomes[ended, 2].bool()
             logs[f"success/{shape}"] = (completed.float().mean() if completed.numel()
                                         else outcomes.new_tensor(0., dtype=torch.float32))
-            eligible = (cohort[:, 0] == index) & seen
+            eligible = (cohort[:, 0] == index) & seen & cohort[:, 3].bool()
             probe = cohort[:, 4].long()
             recent[shape] = cohort[eligible, 2].bool().cpu().tolist() if complete else []
             boundary[shape] = tuple(cohort[eligible & (probe == d), 2].bool().cpu().tolist() if complete else []
@@ -219,7 +221,7 @@ class InsertionEnv(VecEnv):
         for g in self.groups:
             g.noise_scale = self.curriculum_noise_scale(g)
             if g.cfg.training:
-                g.difficulty = (self.noise_curriculum.difficulty if self.noise_curriculum is not None
+                g.difficulty = (self.noise_curriculum.scale_for(g.shape) if self.noise_curriculum is not None
                                 else min(1., self.policy_steps / g.cfg.curriculum_steps))
         rewards = torch.cat([r[0].to(self.device) for r in results])
         dones = torch.cat([r[1].to(self.device) for r in results])

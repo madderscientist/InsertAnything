@@ -260,17 +260,17 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
             if cfg.dynamics in ("nominal", "real"):
                 self.reference_force[ids] = center.exp()
             else:
+                # 参考力为操作员指令输入，直接全幅对数均匀采样 [max(F_wall, F_min), F_max]，不随难度收缩
                 u = self.uniform(n, 1, 0., 1.)[:, 0]
-                self.reference_force[ids] = (
-                    center + (log_lo + (log_hi - log_lo) * u - center) * self.difficulty).exp()
+                self.reference_force[ids] = (log_lo + (log_hi - log_lo) * u).exp()
 
     def wall_friction_force(self, pos: torch.Tensor, q: torch.Tensor, force_z: torch.Tensor,
                             momentum_z: torch.Tensor) -> torch.Tensor:
         """孔壁轴向静摩擦：抵消执行器轴向力与轴向动量，上限随入孔深度线性建立；记入 wall_force_z 供传感"""
         true_tip = pos + rotate(q, self.offset)
         if self.cfg.shape_randomization:
-            in_opening = self.geometry.definition.opening_contains(
-                self.geo, self.shape_params, true_tip[:, None, :2])[:, 0].float()
+            in_opening = self.geometry.definition.inserted(
+                self.geo, self.shape_params, true_tip, q).float()
         else:
             in_opening = (true_tip[:, :2].square().sum(-1) <= self.geometry.radius**2).float()
         depth_scale = ((-true_tip[:, 2] - 0.0005) / self.cfg.inserted_load_depth_m).clamp(0., 1.) * in_opening
@@ -296,13 +296,13 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
         return radial_minimum + (local_vertical[:, 2]*self.geometry.peg_length).clamp_max(0)
 
     def lowest_point_z(self, tip: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
-        """插头底面最低点高度；孔口外的顶点（如落在围框外低处平面）不低于孔口平面"""
+        """插头底面最低点高度；目标开口外（含围框外与 dual 中间诱饵槽）的顶点不低于孔口平面"""
         definition = self.geometry.definition
         vertices = definition.peg_vertices(self.geo, self.shape_params)
         count = vertices.shape[1]
         local = torch.cat((vertices, torch.zeros_like(vertices[..., :1])), -1)
         world = tip[:, None] + rotate(q[:, None].expand(-1, count, -1), local)
-        inside = definition.opening_contains(self.geo, self.shape_params, world[..., :2])
+        inside = definition.target_opening_contains(self.geo, self.shape_params, world[..., :2])
         z = world[..., 2]
         return torch.where(inside, z, z.clamp_min(0.)).amin(-1)
 
@@ -316,10 +316,10 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
         return base.clamp_min(self.cfg.initial_z_min)
 
     def phase(self) -> torch.Tensor:
-        # 阶段监督标签（特权信息）：0 悬空，1 贴板但尖端不在开口投影内，2 尖端在开口投影内受阻，3 已入孔 0.5 mm 以上
+        # 阶段监督标签（特权信息）：0 悬空，1 贴板但未对准目标开口，2 对准目标开口受阻，3 已入孔 0.5 mm 以上
         pos, q, _, _ = self.state()
         tip = tip_pose(pos, q, self.offset)
-        over = (self.geometry.definition.opening_contains(self.geo, self.shape_params, tip[:, None, :2])[:, 0]
+        over = (self.geometry.definition.inserted(self.geo, self.shape_params, tip, q)
                 if self.cfg.shape_randomization
                 else torch.linalg.vector_norm(tip[:, :2], dim=-1) < self.geometry.radius)
         contact = self.step_peak_contact > CONTACT_THRESHOLD_N
@@ -403,13 +403,13 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
     def load_force(self) -> torch.Tensor:
         if not self.cfg.inserted_load_cost:
             return super().load_force()
-        # 入孔后的轴向力由孔壁承担，按入孔深度削减轴向分量（围框外板面不算入孔）
+        # 入孔后的轴向力由孔壁承担，按入孔深度削减轴向分量（围框外板面与诱饵槽不算入孔）
         pos, q, _, _ = self.state()
         true_tip = pos + rotate(q, self.offset)
         true_tip_z = true_tip[:, 2]
         if self.cfg.shape_randomization:
-            inside = self.geometry.definition.opening_contains(
-                self.geo, self.shape_params, true_tip[:, None, :2])[:, 0]
+            inside = self.geometry.definition.inserted(
+                self.geo, self.shape_params, true_tip, q)
             true_tip_z = torch.where(inside, true_tip_z, true_tip_z.clamp_min(0.))
         raw_hole_f = rotate(q, self.raw_wrench[:, :3])
         z_weight = (1.0 + true_tip_z / self.cfg.inserted_load_depth_m).clamp(0.0, 1.0)
@@ -435,9 +435,9 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
             success = success & self.geometry.definition.inserted(self.geo, self.shape_params, tip, q)
         tip_center_z = tip[:, 2]
         if cfg.shape_randomization:
-            # 落在围框外低处平面时不算入孔
-            center_inside = self.geometry.definition.opening_contains(
-                self.geo, self.shape_params, tip[:, None, :2])[:, 0]
+            # 落在围框外低处平面或未对准目标孔时不算入孔
+            center_inside = self.geometry.definition.inserted(
+                self.geo, self.shape_params, tip, q)
             tip_center_z = torch.where(center_inside, tip_center_z, tip_center_z.clamp_min(0.))
         step_force = getattr(self, "step_peak_force", self.peak_force)
         step_moment = getattr(self, "step_peak_moment", self.peak_moment)

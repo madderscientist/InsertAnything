@@ -86,6 +86,12 @@ class DualBladeShape(BoxShape):
                          points_xy: torch.Tensor) -> torch.Tensor:
         return self._in_slot(geo, params, points_xy, None)
 
+    def target_opening_contains(self, geo: PreparedGeometry, params: torch.Tensor,
+                                points_xy: torch.Tensor) -> torch.Tensor:
+        # 仅计两侧目标槽，排除中间诱饵槽，避免单脚误入中间槽获得虚假深度奖励
+        return (self._in_slot(geo, params, points_xy, 1)
+                | self._in_slot(geo, params, points_xy, -1))
+
     def inserted(self, geo: PreparedGeometry, params: torch.Tensor, tip: torch.Tensor,
                  q: torch.Tensor) -> torch.Tensor:
         # 两片插脚尖端须分别位于两侧目标槽内；插头旋转 180° 后两脚互换同样成立

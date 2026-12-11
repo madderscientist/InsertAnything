@@ -326,9 +326,18 @@ class SimulationGroup(Actuator):
         self.rotation_bias_q[ids] = rotvec_quat(self.uniform(
             n, 3, -cfg.rotation_bias, cfg.rotation_bias)*scale)
         if cfg.force_bias or cfg.moment_bias:
-            self.wrench_bias[ids] = torch.cat((
-                self.sample_wrench_bias(n, cfg.force_bias),
-                self.sample_wrench_bias(n, cfg.moment_bias)), -1) * scale
+            f_bias = self.sample_wrench_bias(n, cfg.force_bias) * scale
+            m_bias = self.sample_wrench_bias(n, cfg.moment_bias) * scale
+            # 在腕部传感器系注入静态零偏并伴随变换到名义尖端，保留真机横向零偏产生的 r×F 耦合尖端力矩
+            r_st = self.nominal_offset[ids] + self.calibration[ids] - self.sensor_offset[ids]
+            tip_bias = transform_wrench(f_bias, m_bias, self.sensor_error[ids],
+                                        rotate(self.sensor_error[ids], r_st))
+            if cfg.moment_bias > 0:
+                m_cap = 1.5 * cfg.moment_bias * scale
+                m_norm = torch.linalg.vector_norm(tip_bias[:, 3:], dim=-1, keepdim=True).clamp_min(1e-12)
+                tip_bias = torch.cat((tip_bias[:, :3],
+                                      tip_bias[:, 3:] * torch.minimum(torch.ones_like(m_norm), m_cap / m_norm)), -1)
+            self.wrench_bias[ids] = tip_bias
         else:
             self.wrench_bias.index_fill_(0, ids, 0)
         if (cfg.gravity_residual_force_n > 0 or cfg.gravity_residual_moment_nm > 0) and cfg.dynamics != "nominal":
