@@ -23,7 +23,8 @@ MAIN_EARLY_PLANT = {
     "impedance_rate_hz": None, "impedance_delay_ms": (0, 0), "target_delay_ms": (0, 0),
     "stiction_force": 0.0, "stiction_moment": 0.0, "stiction_force_z": None, "stiction_moment_xy": None,
 }
-# 纯净解耦导纳六弹簧：质心在名义尖端 + 1 kHz 解耦内环 + 200 Hz 隐式导纳外环，下游质量/力臂对齐真机
+# 纯净解耦导纳六弹簧：质心在名义尖端 + 1 kHz 解耦内环 + 200 Hz 隐式导纳外环
+# 保持轻下游刚体（继承 MAIN_EARLY_PLANT 的 0.2–0.4 kg、无长力臂），避免下游惯量超过浮体自身惯量 0.003–0.008 kg·m² 产生 1 ms 虚假过载
 PURE_PIPER_PLANT = {
     **MAIN_EARLY_PLANT,
     "tip_com": True, "six_admittance": True,
@@ -31,8 +32,6 @@ PURE_PIPER_PLANT = {
     "mass_min_kg": 0.7, "mass_max_kg": 1.5,
     "inertia_min_kgm2": 0.003, "inertia_max_kgm2": 0.008,
     "damping_ratio_min": 1.0, "damping_ratio_max": 1.0,
-    "down_mass_min_kg": 0.4, "down_mass_max_kg": 1.0,
-    "sensor_tip_min_m": 0.15, "sensor_tip_max_m": 0.25,
     "gain_rotation_rad": 0.0,
     "impedance_rate_hz": None, "impedance_delay_ms": (0, 0), "target_delay_ms": (0, 15),
 }
@@ -144,8 +143,8 @@ class InsertionCfg:
     force_bias: float = 0.5
     moment_bias: float = 0.1
     wrench_bias_distribution: str = "uniform_magnitude"
-    gravity_residual_mass_fraction: float = 0.0
-    gravity_residual_com_m: float = 0.0
+    gravity_residual_force_n: float = 0.0
+    gravity_residual_moment_nm: float = 0.0
 
     # 执行器（actuators/：six_spring 或 piper_x）与物理随机化
     actuator: str = "six_spring"
@@ -270,7 +269,7 @@ class InsertionCfg:
         # 关键物理尺度与范围
         positive = (self.clearance, self.scale, self.episode_seconds, self.translation_limit, self.rotation_limit,
                     self.max_force, self.max_moment, self.filter_seconds, self.inserted_load_depth_m,
-                    self.target_depth_min_m, self.time_cost_per_second, self.position_cost_per_second,
+                    self.target_depth_min_m, self.time_cost_per_second,
                     self.position_cost_cap, self.xy_cost_radius_fraction, self.orientation_cost_reference_deg,
                     self.load_cost_cap, self.action_cost_cap, self.stagnation_speed_threshold_mps,
                     self.stagnation_window_seconds, self.completion_bonus, self.safety_failure_penalty,
@@ -282,7 +281,8 @@ class InsertionCfg:
                   self.rotation_bias, self.position_noise, self.rotation_noise, self.force_noise,
                   self.moment_noise, self.force_bias, self.moment_bias, self.wrench_hysteresis_fraction,
                   self.force_deadzone, self.moment_deadzone, self.stiction_force, self.stiction_moment,
-                  self.wall_friction_force, self.plate_outer_radius_m, self.orientation_cost_per_second,
+                  self.wall_friction_force, self.plate_outer_radius_m,
+                  self.position_cost_per_second, self.orientation_cost_per_second,
                   self.force_cost_per_second, self.moment_cost_per_second, self.load_rate_cost_per_second,
                   self.stagnation_cost_per_second, self.surface_z_free_m, self.action_cost_per_second,
                   self.action_change_cost_per_second, self.inserted_action_cost_per_second,
@@ -388,8 +388,8 @@ class InsertionCfg:
                 raise ValueError("wrench reference force bounds must satisfy 0 < min <= max <= max_force and wall_friction_force <= max")
         if (not 0 <= self.gain_rotation_rad <= 0.5 or not 0 <= self.hard_state_reset_probability <= 1
                 or self.success_hold_steps < 1 or self.curriculum_steps < 1
-                or not (math.isfinite(self.gravity_residual_mass_fraction) and 0 <= self.gravity_residual_mass_fraction <= 0.5)
-                or not (math.isfinite(self.gravity_residual_com_m) and 0 <= self.gravity_residual_com_m <= 0.05)
+                or not (math.isfinite(self.gravity_residual_force_n) and 0 <= self.gravity_residual_force_n <= self.max_force)
+                or not (math.isfinite(self.gravity_residual_moment_nm) and 0 <= self.gravity_residual_moment_nm <= self.max_moment)
                 or not (math.isfinite(self.orientation_free_air_weight) and 0 <= self.orientation_free_air_weight <= 1)
                 or not (math.isfinite(self.orientation_far_weight) and self.orientation_far_weight >= 0)
                 or not (isinstance(self.noise_zero_steps, int) and isinstance(self.noise_full_steps, int)
@@ -481,7 +481,7 @@ class InsertionCfg:
             "inserted_action_cost_per_second": 0.0, "excess_action_cost_per_second": 0.0,
             "escape_tilt_deg": 35.0,
             "initial_z_near_max_m": None,
-            "gravity_residual_mass_fraction": 0.0, "gravity_residual_com_m": 0.0,
+            "gravity_residual_force_n": 0.0, "gravity_residual_moment_nm": 0.0,
             "orientation_free_air_weight": 0.0, "orientation_far_weight": 0.0,
             "wrench_reference_force_min_n": None, "wrench_reference_force_max_n": None,
             "initial_xy": 0.003, "workspace_xy_radius_m": 0.025 * values.get("scale", 1.0),

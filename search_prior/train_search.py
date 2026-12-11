@@ -35,7 +35,7 @@ from insertion.training import atomic_json, supervise, validate_ppo_batch_layout
 SEARCH_SHAPES = ("triangle", "pentagon", "hexagon", "l", "rectangle", "dual")
 # 三路训练共享对象域（本地 baseline 六弹簧、云端空间记忆六弹簧、远程 PiPER-X 共用）：
 # 1) 10 N 孔壁摩擦 + 参考力 F_ref ∈ [max(F_wall, 3), 15] N 归一化与联动奖励；
-# 2) 力传感器 3D 软死区 0.5 N / 0.03 N·m + 2% 滞回 + 1.5 N / 0.20 N·m 常值零偏 + ±10% 质量 / ±1 cm 质心重力补偿残差；
+# 2) 力传感器 3D 软死区 0.5 N / 0.03 N·m + 2% 滞回 + 1.5 N / 0.20 N·m 常值零偏 + 0.75 N / 0.10 N·m 姿态相关重力补偿残差；
 # 3) 真机级闭环延迟（反馈 10–22 ms，目标 0–15 ms）与导纳内环刚度随机化（600–1000 N/m, 15–30 N·m/rad）；
 # 4) 宽初态覆盖（z 50/50 混合 [1,10]/[10,45] mm，倾角每轴 ±25° 角落最大 35.4°，偏航 ±25°，逃逸 45°），随统一 ADR 难度课程同步推进；
 # 5) 0.6 s 稳态保持（30 步）、8 s 回合与 15% 困难状态重置。
@@ -49,7 +49,7 @@ MAIN_EARLY_DOMAIN = dict(
     wrench_reference_force_min_n=3.0, wrench_reference_force_max_n=15.0,
     force_deadzone=0.5, moment_deadzone=0.03, wrench_hysteresis_fraction=0.02,
     force_bias=1.5, moment_bias=0.20,
-    gravity_residual_mass_fraction=0.10, gravity_residual_com_m=0.01,
+    gravity_residual_force_n=0.75, gravity_residual_moment_nm=0.10,
     hard_state_reset_probability=0.15, success_hold_steps=30,
     initial_z_min=0.001, initial_z_max=0.045, initial_z_near_max_m=0.010,
     initial_plane_margin=0.001, workspace_z_max_m=0.070,

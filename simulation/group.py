@@ -85,8 +85,8 @@ class SimulationGroup(Actuator):
         self.last_action = torch.zeros(self.n, 6, device=device)
         self.wrench = torch.zeros(self.n, 6, device=device)
         self.wrench_bias = torch.zeros_like(self.wrench)
-        self.gravity_delta_mass = torch.zeros(self.n, 1, device=device)
-        self.gravity_delta_com = torch.zeros(self.n, 3, device=device)
+        self.gravity_force = torch.zeros(self.n, 1, device=device)
+        self.gravity_moment = torch.zeros(self.n, 3, device=device)
         self.raw_wrench = torch.zeros_like(self.wrench)
         self.last_raw_wrench = torch.zeros_like(self.wrench)
         self.filtered_sensor = torch.zeros_like(self.wrench)
@@ -331,15 +331,14 @@ class SimulationGroup(Actuator):
                 self.sample_wrench_bias(n, cfg.moment_bias)), -1) * scale
         else:
             self.wrench_bias.index_fill_(0, ids, 0)
-        if (cfg.gravity_residual_mass_fraction > 0 or cfg.gravity_residual_com_m > 0) and cfg.dynamics != "nominal":
-            self.gravity_delta_mass[ids] = (
-                self.uniform(n, 1, -cfg.gravity_residual_mass_fraction, cfg.gravity_residual_mass_fraction)
-                * self.down_mass[ids] * scale)
-            self.gravity_delta_com[ids] = (
-                self.uniform(n, 3, -cfg.gravity_residual_com_m, cfg.gravity_residual_com_m) * scale)
+        if (cfg.gravity_residual_force_n > 0 or cfg.gravity_residual_moment_nm > 0) and cfg.dynamics != "nominal":
+            self.gravity_force[ids] = self.uniform(
+                n, 1, -cfg.gravity_residual_force_n, cfg.gravity_residual_force_n) * scale
+            self.gravity_moment[ids] = self.uniform(
+                n, 3, -cfg.gravity_residual_moment_nm, cfg.gravity_residual_moment_nm) * scale
         else:
-            self.gravity_delta_mass.index_fill_(0, ids, 0)
-            self.gravity_delta_com.index_fill_(0, ids, 0)
+            self.gravity_force.index_fill_(0, ids, 0)
+            self.gravity_moment.index_fill_(0, ids, 0)
         if cfg.wrench_hysteresis_fraction == 0 or cfg.dynamics == "nominal":
             self.sensor_hysteresis.index_fill_(0, ids, 0)
         elif cfg.dynamics == "real":
@@ -359,17 +358,19 @@ class SimulationGroup(Actuator):
         elif cfg.dynamics == "real":
             self.delay.index_fill_(0, ids, 1)
 
-    def sensor_bias(self, q: torch.Tensor) -> torch.Tensor:
-        """工具系尖端力旋量偏置：常值零偏 + 姿态相关重力补偿残差（δm·Rᵀg 与 r_com×b_F + m·δc×Rᵀg）"""
+    def sensor_bias(self, q: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:
+        """工具系尖端力旋量偏置：常值零偏 + 相对竖直去皮姿态的重力补偿残差（f_g·Δĝ 与 m_g×Δĝ）"""
         cfg = self.cfg
-        if cfg.gravity_residual_mass_fraction == 0 and cfg.gravity_residual_com_m == 0:
-            return self.wrench_bias
-        g_world = self.constant(0.0, 0.0, -9.81).expand(self.n, 3)
-        g_local = rotate(quat_inv(q), g_world)
-        b_f = self.gravity_delta_mass * g_local
-        r_com = self.com_offset - self.nominal_offset
-        b_m = torch.linalg.cross(r_com, b_f) + self.down_mass * torch.linalg.cross(self.gravity_delta_com, g_local)
-        return self.wrench_bias + torch.cat((b_f, b_m), dim=-1)
+        wb = self.wrench_bias if ids is None else self.wrench_bias[ids]
+        if cfg.gravity_residual_force_n == 0 and cfg.gravity_residual_moment_nm == 0:
+            return wb
+        g_tare = self.constant(0.0, 0.0, -1.0).expand(len(q), 3)
+        dg = rotate(quat_inv(q), g_tare) - g_tare
+        gf = self.gravity_force if ids is None else self.gravity_force[ids]
+        gm = self.gravity_moment if ids is None else self.gravity_moment[ids]
+        b_f = gf * dg
+        b_m = torch.linalg.cross(gm, dg)
+        return wb + torch.cat((b_f, b_m), dim=-1)
 
     def place_tool(self, ids: torch.Tensor, pos: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
         """真实尖端置于 pos、姿态 q 且静止；策略目标与执行器状态从此处开始，返回控制器认为的尖端位置"""
@@ -414,8 +415,11 @@ class SimulationGroup(Actuator):
 
     def reset_position_observation(self, ids: torch.Tensor, observed_tip: torch.Tensor) -> None:
         n = len(ids)
-        self.position_delay_frames[ids] = torch.randint(
-            0, 2, (n,), generator=self.generator, device=self.device)
+        if self.cfg.dynamics == "nominal":
+            self.position_delay_frames.index_fill_(0, ids, 0)
+        else:
+            self.position_delay_frames[ids] = torch.randint(
+                0, 2, (n,), generator=self.generator, device=self.device)
         position_noise = self.normal(n, 3, self.cfg.position_noise)*self.episode_noise_scale[ids, None]
         error = self.goal[ids] + self.bias[ids] - observed_tip - position_noise
         self.position_history[ids] = error[:, None, :].expand(-1, 2, -1)
@@ -478,8 +482,11 @@ class SimulationGroup(Actuator):
     # ---- 传感与观测 ----
     def update_sensor(self) -> None:
         q, acc, alpha_local, omega_local, constraint_f, contact_m = self.tool_dynamics()
-        contact_f = torch.cat((
-            constraint_f[:, :2], (constraint_f[:, 2] + self.wall_force_z).unsqueeze(-1)), dim=-1)
+        wall_vec = torch.zeros_like(constraint_f)
+        wall_vec[:, 2] = self.wall_force_z
+        contact_f = constraint_f + wall_vec
+        # 孔壁摩擦作用于真实尖端 offset，同步计入关于工具原点的接触力矩避免倾斜时出现虚假尖端力矩
+        contact_m = contact_m + torch.linalg.cross(rotate(q, self.offset), wall_vec)
         self.step_peak_contact.copy_(torch.maximum(
             self.step_peak_contact, torch.linalg.vector_norm(contact_f, dim=-1)))
         inertial_m = rotate(q, self.down_inertia * alpha_local

@@ -89,6 +89,7 @@ class PiperX(_HostBase):
         self.payload = torch.full((n, 1), math.sqrt(cfg.piper_payload_kg[0] * cfg.piper_payload_kg[1]), **f64)
         self.payload_top = torch.full((n, 1), sum(cfg.piper_payload_top_m) / 2, **f64)
         self.payload_radius = torch.full((n, 1), sum(cfg.piper_payload_radius_m) / 2, **f64)
+        self.payload_com = torch.zeros(n, 3, device=device)
         self.armature_factor = torch.ones(n, 6, **f64)
         self.damping_scale = torch.ones(n, 1, **f64)
         self.joint_friction = torch.zeros(n, 6, **f64)
@@ -186,6 +187,7 @@ class PiperX(_HostBase):
         zero = torch.zeros(n, 2, dtype=torch.float64, device=self.device)
         model.body_pos[:][ids, self.mount_id] = torch.cat((zero, self.tip_offset[ids] - GRIPPER_TIP_BASE_M), -1).float()
         com, inertia = self.payload_inertial(ids)
+        self.payload_com[ids] = com.float()
         model.body_mass[:][ids, self.body_id] = self.payload[ids, 0].float()
         model.body_ipos[:][ids, self.body_id] = com.float()
         model.body_inertia[:][ids, self.body_id] = inertia.float()
@@ -248,7 +250,10 @@ class PiperX(_HostBase):
     def reset_actuator_state(self, ids: torch.Tensor, nominal_tip: torch.Tensor, q: torch.Tensor) -> None:
         joints = self.sim.data.qpos[:][ids].double()
         self.joint_history[ids] = torch.cat((joints, torch.zeros_like(joints)), -1).float().unsqueeze(1)
-        self.wrench_history.index_fill_(0, ids, 0)
+        if self.cfg.piper_controller == "admittance":
+            self.wrench_history[ids] = self.sensor_bias(q, ids).unsqueeze(1)
+        else:
+            self.wrench_history.index_fill_(0, ids, 0)
         joint_kd = self.controller.joint_damping(joints, self.controller_tip(ids), ids)
         self.joint_kd[ids] = joint_kd
         self.controller.reset(ids)
@@ -295,7 +300,7 @@ class PiperX(_HostBase):
         joints, velocity = self.sim.data.qpos[:].double(), self.sim.data.qvel[:].double()
         measured_q, measured_dq = joints, velocity
         bias = (self.sensor_bias(self.state()[1])
-                if (cfg.gravity_residual_mass_fraction > 0 or cfg.gravity_residual_com_m > 0)
+                if (cfg.gravity_residual_force_n > 0 or cfg.gravity_residual_moment_nm > 0)
                 else self.wrench_bias)
         sensed_wrench = self.wrench + bias
         if cfg.impedance_delay_ms[1]:
@@ -329,8 +334,12 @@ class PiperX(_HostBase):
         self.tick.add_(1)
         pos, q, v, _ = self.state()
         wall_f = self.wall_friction_force(pos, q, self.command_force[:, 2].float(), AXIAL_MASS_KG * v[:, 2])
-        self.applied_wrench.zero_()
-        self.applied_wrench[:, 2].copy_(wall_f)
+        wall_vec = torch.zeros(self.n, 3, device=self.device)
+        wall_vec[:, 2] = wall_f
+        self.applied_wrench[:, :3].copy_(wall_vec)
+        # 孔壁摩擦作用于真实尖端 offset，换算到插头质心 payload_com
+        arm_wall = rotate(q, self.offset - self.payload_com)
+        self.applied_wrench[:, 3:].copy_(torch.linalg.cross(arm_wall, wall_vec))
 
     def advance_physics(self) -> None:
         # 200 Hz 控制器更新按子步序号静态调度，只能整步捕获，不能逐子步复用同一张图

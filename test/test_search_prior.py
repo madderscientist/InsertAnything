@@ -430,6 +430,44 @@ class SearchPriorTests(unittest.TestCase):
             step_update(restored)
         self.assertEqual(restored.entropy_alpha, 0.0)
 
+        # 5) 对称路径：从已拆分检查点切回 std_lr_scale=1.0 时逐张量还原 Adam 动量
+        unsplit = make(0.12, std_lr_scale=1.0)
+        unsplit.load(saved_dual, None, True)
+        unsplit_log_std: Any = getattr(unsplit.actor.distribution, "log_std")
+        self.assertEqual(tuple(unsplit.optimizer.state[unsplit_log_std]["exp_avg"].shape),
+                         tuple(unsplit_log_std.shape))
+
+        # 6) wrench_scale 使 smooth_loss 微扰按 F_ref 缩放，大 F_ref 下微扰幅度更小
+        obs_w = TensorDict({"actor": torch.zeros(4, 13), "critic": torch.zeros(4, 15),
+                            "free_air": torch.ones(4, 1), "noise_scale": torch.ones(4, 1),
+                            "wrench_scale": torch.full((4, 6), 1.0)}, [4])
+        actor_s = SkipRNNModel(obs_w, groups, "actor", 6, **model, rnn_num_layers=1,
+                               distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.12})
+        critic_s = SkipRNNModel(obs_w, groups, "critic", 1, **model, rnn_num_layers=2)
+        storage_s = RolloutStorage("rl", 4, 4, obs_w, [6])
+        alg_s = SmoothPPO(actor_s, critic_s, storage_s, smooth_coef=1.0, smooth_force_std=1.0, smooth_moment_std=0.1)
+        with torch.inference_mode():
+            for _ in range(4):
+                alg_s.act(obs_w)
+                alg_s.process_env_step(obs_w, torch.zeros(4), torch.zeros(4, dtype=torch.long), {})
+            alg_s.compute_returns(obs_w)
+        batch = next(alg_s.storage.recurrent_mini_batch_generator(1, 1))
+        assert batch.observations is not None
+        clean = alg_s.actor(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[0])
+        torch.manual_seed(0)
+        loss_unit = float(alg_s.smooth_loss(batch, clean))
+        batch.observations["wrench_scale"] = torch.full_like(batch.observations["wrench_scale"], 10.0)
+        torch.manual_seed(0)
+        loss_scaled = float(alg_s.smooth_loss(batch, clean).detach())
+        self.assertGreater(loss_unit, loss_scaled * 5.0)
+        # RNN 补零步中 wrench_scale=0 且 free_air=0 时绝不能产生 inf*0=NaN
+        batch.observations["wrench_scale"][0] = 0.0
+        batch.observations["free_air"][0] = 0.0
+        loss_padded = alg_s.smooth_loss(batch, clean)
+        self.assertTrue(torch.isfinite(loss_padded).all())
+        loss_padded.backward()
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in actor_s.parameters() if p.grad is not None))
+
     def test_radial_obs_encoder_action_bound_and_onnx_jit_export(self):
         import importlib.util
         from insertion.env.rewards import orientation_cost
@@ -456,6 +494,11 @@ class SearchPriorTests(unittest.TestCase):
         x_neg = torch.cat((big_dp, -big_q * 0.6, torch.tensor([[50., -30., 20., 10., -20., 5.]])), -1)
         y_pos, y_neg = enc(x_pos), enc(x_neg)
         torch.testing.assert_close(y_pos, y_neg, atol=1e-6, rtol=1e-6)
+        # 180° (qw == 0) 边界也须满足 q ↔ -q 不变性
+        q_pi = torch.tensor([[0.0, 0.0, 1.0, 0.0]])
+        x_pi_pos = torch.cat((big_dp, q_pi, torch.zeros(1, 6)), -1)
+        x_pi_neg = torch.cat((big_dp, -q_pi, torch.zeros(1, 6)), -1)
+        torch.testing.assert_close(enc(x_pi_pos), enc(x_pi_neg), atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(y_pos[:, :3] / y_pos[:, :3].norm(dim=-1, keepdim=True), dp_dir, atol=1e-6, rtol=1e-6)
         self.assertLess(float(y_pos[:, :3].norm()), 0.080 / 0.010)
         self.assertLess(float(y_pos[:, 6:9].norm()), 3.0 / 0.20)
@@ -499,7 +542,7 @@ class SearchPriorTests(unittest.TestCase):
                                           "contract": contract(cfg, runner)}}, ckpt)
                     export(ckpt, root / "jit", samples=100)
                     if importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"):
-                        rep = export_onnx(ckpt, root / "onnx", samples=100, check_ood=False)
+                        rep = export_onnx(ckpt, root / "onnx", samples=100, prune_std=True, check_ood=False)
                         self.assertLess(rep["ood"]["h1_max_action_pos"], DEFAULT_ACTION_BOUND[0] * (1 + 1e-5))
                         self.assertLess(rep["ood"]["h1_max_action_rot"], DEFAULT_ACTION_BOUND[1] * (1 + 1e-5))
                         self.assertLess(rep["ood"]["h2_max_quat_sign_error"], 1e-5)

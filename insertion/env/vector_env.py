@@ -191,9 +191,16 @@ class InsertionEnv(VecEnv):
         center = torch.tensor([math.log(low * high) / 2] * 3 + [math.log(rot_low * rot_high) / 2] * 3,
                               device=self.device)
         stiffness = torch.cat([g.k.to(self.device) for g in self.groups]).log() - center
+        wrench_scale = torch.cat([
+            torch.cat((g.reference_force[:, None].expand(-1, 3),
+                       (g.reference_force[:, None] * (g.cfg.max_moment / g.cfg.max_force)).expand(-1, 3)), -1).to(self.device)
+            if g.cfg.wrench_reference_force_min_n is not None
+            else torch.ones(g.n, 6, device=self.device)
+            for g in self.groups])
         actor = torch.cat([p[0].to(self.device) for p in pairs])
         critic = torch.cat([p[1].to(self.device) for p in pairs])
-        obs = {"free_air": free_air, "noise_scale": noise_scale, "phase": phase, "stiffness": stiffness}
+        obs = {"free_air": free_air, "noise_scale": noise_scale, "phase": phase,
+               "stiffness": stiffness, "wrench_scale": wrench_scale}
         if self.groups[0].cfg.spatial_memory and self.groups[0].cfg.training:
             patches = self.concurrent_groups(lambda group, pair: group.spatial_height_target(pair[0]), pairs)
             obs[HEIGHT_TARGET] = torch.cat([height.to(self.device) for height in patches])
@@ -230,7 +237,7 @@ class InsertionEnv(VecEnv):
             scale_ok = torch.isclose(episode_scales, scale_target)
             clearance_ok = torch.isclose(episode_clearances, clearance_target, rtol=0., atol=1e-9)
             eligible = (((probes == 0) | ((probes == 1) & scale_ok) | ((probes == 2) & clearance_ok))
-                        & (terminal["reason"] != CURRICULUM_TRUNCATION))
+                        & ~terminal["hard_start"] & (terminal["reason"] != CURRICULUM_TRUNCATION))
             terminal["curriculum_boundary"] = probes
             terminal["curriculum_eligible"] = eligible
             if not self.curriculum_distributed:

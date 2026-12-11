@@ -90,8 +90,15 @@ class ObservationEncoder(nn.Module):
             if kind == "quat":
                 q_norm = torch.sqrt((chunk * chunk).sum(dim=-1, keepdim=True).clamp_min(1e-12))
                 q_unit = chunk / q_norm
-                sign = torch.where(torch.narrow(q_unit, -1, 0, 1) < 0.0, -2.0, 2.0)
-                vec = sign * torch.narrow(q_unit, -1, 1, 3)
+                # 与 canonical_quat 一致的字典序首个非零分量定号，含 qw == 0（±180° 偏航）仍严格 q ↔ -q 不变
+                sign = torch.ones_like(torch.narrow(q_unit, -1, 0, 1))
+                undecided = torch.ones_like(sign, dtype=torch.bool)
+                for idx in range(4):
+                    comp = torch.narrow(q_unit, -1, idx, 1)
+                    nonzero = comp.abs() > 1e-7
+                    sign = torch.where(undecided & nonzero, torch.where(comp < 0.0, -1.0, 1.0), sign)
+                    undecided = undecided & ~nonzero
+                vec = (2.0 * sign) * torch.narrow(q_unit, -1, 1, 3)
             else:
                 vec = chunk
             parts.append(_radial_squash(vec, bound) / scale)

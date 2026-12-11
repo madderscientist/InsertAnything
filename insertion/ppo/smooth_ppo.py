@@ -73,7 +73,8 @@ class SmoothPPO(PPO):
         dist_params = list(dist.parameters()) if dist is not None else []
         dist_set = set(dist_params)
         split_std = std_lr_scale < 1.0 and bool(dist_params)
-        self.std_param_indices = tuple(i for i, p in enumerate(actor_params) if p in dist_set) if split_std else ()
+        self.dist_param_indices = tuple(i for i, p in enumerate(actor_params) if p in dist_set)
+        self.std_param_indices = self.dist_param_indices if split_std else ()
         self.num_actor_params = len(actor_params)
 
         phase_head = getattr(self.critic, "phase_head", None)
@@ -130,13 +131,23 @@ class SmoothPPO(PPO):
             ids = [i for group in saved["param_groups"] for i in group["params"]]
             if len(ids) != sum(len(group["params"]) for group in groups):
                 raise ValueError("checkpoint optimizer parameter count does not match the model")
-            if self.std_param_indices:
+            saved_split = (bool(self.dist_param_indices)
+                           and len(saved["param_groups"][0]["params"]) == self.num_actor_params - len(self.dist_param_indices))
+            if self.std_param_indices and not saved_split:
                 # 旧检查点 actor 参数未拆分：按索引把 std 参数移到 actor 主体之后，逐张量保留 Adam 动量
                 std_set = set(self.std_param_indices)
                 actor_ids = ids[:self.num_actor_params]
                 ids = ([actor_ids[i] for i in range(self.num_actor_params) if i not in std_set]
                        + [actor_ids[i] for i in self.std_param_indices]
                        + ids[self.num_actor_params:])
+            elif not self.std_param_indices and saved_split:
+                # 从已拆分检查点切回 std_lr_scale=1.0：按原索引将 std 参数插回 actor 主体，保持动量逐张量对齐
+                n_body = self.num_actor_params - len(self.dist_param_indices)
+                body_iter = iter(ids[:n_body])
+                std_iter = iter(ids[n_body:self.num_actor_params])
+                std_set = set(self.dist_param_indices)
+                actor_ids = [next(std_iter) if i in std_set else next(body_iter) for i in range(self.num_actor_params)]
+                ids = actor_ids + ids[self.num_actor_params:]
             regrouped, start = [], 0
             for group in groups:
                 regrouped.append({**saved["param_groups"][0], "params": ids[start:start + len(group["params"])]})
@@ -194,7 +205,13 @@ class SmoothPPO(PPO):
         obs = batch.observations
         free = obs["free_air"]
         actor_obs = obs["actor"].clone()
-        actor_obs[..., WRENCH_SLICE] += (torch.randn_like(actor_obs[..., WRENCH_SLICE]) * self.smooth_std
+        # 开启 F_ref 归一化时，同步按 (F_ref, M_ref) 缩放微扰标准差；RNN 补零步 wrench_scale=0 须置零防 inf*0=NaN
+        if "wrench_scale" in obs:
+            scale = obs["wrench_scale"]
+            std = torch.where(scale > 0, self.smooth_std / scale.clamp_min(1e-6), torch.zeros_like(scale))
+        else:
+            std = self.smooth_std
+        actor_obs[..., WRENCH_SLICE] += (torch.randn_like(actor_obs[..., WRENCH_SLICE]) * std
                                          * free * obs["noise_scale"])
         perturbed = obs.clone(False)
         perturbed["actor"] = actor_obs

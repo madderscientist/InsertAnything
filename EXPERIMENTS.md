@@ -250,8 +250,12 @@ priv_s2 第 200 轮确定性评估（位置/转角误差，运动中/静止，�
 - **根治方案（2026-12-10 v2：`six_adm_sim2real_v2_20261210`）**：
   - Actor 改用物理分组保方向有理径向 `ObservationEncoder`（去冗余 $q_w$，严格 $q\equiv -q$）+ 输出均值 `ActionBound(60 mm, 20°)`；
   - 拓宽初态至 `z∈[1,45] mm`、倾角每轴 `±25°`（角落最大 `35.4°`）、`yaw≤25°`、`escape_tilt=45°`，并加自由空间倾角保底/远场奖励；初态与 `ADR.difficulty` 合并为统一课程（早先曾试独立 500 轮硬爬坡，但在策略未站稳时持续推高初态反拖慢 ADR 晋级，已于 iter ~388 合并回统一课程并将 `std_lr_scale` 由 0.2 调至 0.8）；
-  - 扩大零偏至 `force_bias=1.5 N`、`moment_bias=0.20 N·m`，新增姿态相关重力补偿残差 `sensor_bias(q)`（±10% 质量 / ±1 cm 质心）并校准 `down_mass=[0.4,1.0] kg`、`sensor_tip=[0.15,0.25] m`；
-  - 开启增广拉格朗日防坍缩（`target_std=0.20, std_lr_scale=0.2`）与 `export_policy.py` H1–H4 导出门禁。
+  - 扩大零偏至 `force_bias=1.5 N`、`moment_bias=0.20 N·m`，新增与动态惯性解耦的姿态相关重力补偿残差 `sensor_bias(q)`（`gravity_residual_force_n=0.75 N`、`gravity_residual_moment_nm=0.10 N·m`）；`PURE_PIPER_PLANT` 保持物理自洽的轻下游惯性（`down_mass=[0.2,0.4] kg`、`sensor_tip=None`），早先误设 `0.4–1.0 kg / 0.15–0.25 m` 使下游惯量超过浮体总惯量（`0.003–0.008 kg·m²`），触发 97% 为 1 ms 虚假惯性力矩的 3× 过载罚分（`-0.026 → -0.014`，纯惯性超限 `747 → 0`），已于 iter ~1160 修正并续训；
+  - 开启增广拉格朗日防坍缩（`target_std=0.20, std_lr_scale=0.8`）与 `export_policy.py` H1–H4 导出门禁；并在 iter 652 同步分叉远端 2×3090 对照组 `six_adm_sim2real_v2_noshape_20261210`（仅置 `position_cost_per_second=0, orientation_cost_per_second=0` 验证去除过程整形奖励的效果）。
+  - **2026-12-10 Carbon 代码审计修复（commit `156a5d6` / `6a45397`，于本地 iter 1408 / 远端 iter 1059 停机验证后上线）**：
+    1. **P0-1 孔壁摩擦力矩臂缺失**：`simulation/group.py`、`actuators/six_spring/actuator.py`、`actuators/piper_x/actuator.py` 中 `wall_force_z` 原未计入 `rotate(q, offset) × [0, 0, wall_f]`，导致倾斜插入 10 N 摩擦时传感器出现高达 0.21 N·m 的虚假尖端力矩；已补齐传感器与刚体施加力矩。
+    2. **P0-2 `smooth_loss` 噪声未按 `F_ref` 缩放**：`insertion/env/vector_env.py` 与 `insertion/ppo/smooth_ppo.py` 新增 `wrench_scale`（`[F_ref×3, M_ref×3]`），将平滑正则微扰同步缩放到无量纲观测空间，并用 `torch.where(scale > 0, ...)` 防护 RNN 补零步 `inf * 0 = NaN`。
+    3. **P0-3 / P1 / P2 修复**：`sensor_bias(q)` 补齐竖直去皮差分；重置时力延迟历史初始化为 `sensor_bias(q)` 而非 0；`hard_start` 排除在 ADR `eligible` 外；`ObservationEncoder` 补齐 $q_w = 0$ 四分量字典序符号不变性；`SmoothPPO.load` 支持拆分/未拆分对称互转；`PlantGroup.load_force` 增加 `opening_contains` 门控；`export_policy.py` 修复 gSDE `--prune-std`、物理工作空间检查（允许导纳虚拟目标超前裕度）及 `orientation_cost=0` 下 H3 门控。
   - **早期验证（v2 仅跑至 iter 205，`noise_scale≈0.25`）**：H1/H2 架构保证通过；H3 全部 96 组 10–40° 姿态已 `sign_ok=True, max_over=0.0°, max_fin=3.6°`（Bug-1 终态 **`2.6°`**）；`F_ref=5 N / 15 N` 下全部 ±1.5 N / ±0.2 N·m 零偏均 `< 2 mm`（0/60 上抬）。
 
 ## PiPER-X 整臂插入（`--actuator piper_x`，baseline 结构，稠密奖励，8 s，从零训练）

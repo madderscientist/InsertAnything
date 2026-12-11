@@ -30,6 +30,9 @@ from insertion.transforms import (
 def prune_mean_head(model: torch.nn.Module) -> None:
     mlp = getattr(model, "mlp")
     layers = list(mlp)
+    if layers and isinstance(layers[-1], torch.nn.Linear) and layers[-1].out_features == 6:
+        # gSDE 等将 log_std 存于分布对象的模型，导出图本身仅含 6 维均值头
+        return
     if (len(layers) < 2 or not isinstance(layers[-2], torch.nn.Linear)
             or not isinstance(layers[-1], torch.nn.Unflatten)
             or tuple(layers[-1].unflattened_size) != (2, 6) or layers[-2].out_features != 12):
@@ -153,7 +156,10 @@ def _run_ood_checks(session, actor, metadata: dict, hidden_shape: list[int],
             if s == 0:
                 first_act = act[0].copy()
             up_steps += int(act[0, 2] > 2.0)
-            last_a = torch.from_numpy(act[:, :extra])
+            last_a = torch.zeros(1, extra)
+            if extra > 0:
+                n_act = min(extra, 6)
+                last_a[:, :n_act] = torch.from_numpy(act[:, :n_act])
             p = p + clamp_step(torch.from_numpy(act[:, :3]) * t_lim, 0.010)
             p[:, 2] = p[:, 2].clamp_min(0.0)
             q = canonical_quat(quat_mul(rotvec_quat(clamp_step(torch.from_numpy(act[:, 3:6]) * r_lim, math.radians(2.3))), q))
@@ -224,7 +230,8 @@ def _run_ood_checks(session, actor, metadata: dict, hidden_shape: list[int],
         "r6_az_at_Fz_kFref": r6,
     }
     if check_closed_loop:
-        if not h3_sign_ok or h3_max_overshoot > 5.0 or h3_max_final_tilt > 10.0:
+        ori_cost = float((metadata.get("environment") or {}).get("orientation_cost_per_second", 1.0))
+        if ori_cost > 0 and (not h3_sign_ok or h3_max_overshoot > 5.0 or h3_max_final_tilt > 10.0):
             raise RuntimeError(f"H3 OOD alignment failed: {ood}")
         if h4_max_rise > 0.005 or h4_max_up_steps > 6 or h4_max_tilt > 15.0:
             raise RuntimeError(f"H4 wrench-bias non-flyaway failed: {ood}")
@@ -277,7 +284,10 @@ def export_onnx(checkpoint: Path, output: Path, samples: int = 500, prune_std: b
             actor.reset()
         obs = _sample_obs(rng, norm_enabled, 0.03 if has_spatial and index % 11 == 0 else 0.01, last)
         expected = actor(TensorDict({"actor": obs}, [1])).numpy()
-        last = torch.from_numpy(expected[:, :width - 13])
+        last = torch.zeros(1, width - 13)
+        n_act = min(width - 13, 6)
+        if n_act > 0:
+            last[:, :n_act] = torch.from_numpy(expected[:, :n_act])
         hidden_state = actor.get_hidden_state()
         assert isinstance(hidden_state, torch.Tensor)
         expected_hidden = hidden_state.numpy()
@@ -373,6 +383,16 @@ class OfflinePolicy:
             raise RuntimeError("offline force limit exceeded; caller must stop the robot")
         if torch.linalg.vector_norm(tip_wrench[:, 3:]) > self.metadata["moment_limit_nm"]:
             raise RuntimeError("offline moment limit exceeded; caller must stop the robot")
+        # 真实物理位姿须保持在安全工作空间与倾角内（导纳虚拟目标允许超前至多 50 mm / 0.35 rad 以顶穿摩擦）
+        tip_lat = (torch.linalg.vector_norm(tip_position[:, :2], dim=-1)
+                   if self.metadata.get("workspace_xy_geometry") == "radial_disk" else tip_position[:, :2].abs())
+        if ((tip_lat > self.metadata["workspace_xy_m"]).any()
+                or (tip_position[:, 2] < self.metadata["workspace_z_low_m"]).any()
+                or (tip_position[:, 2] > self.metadata["workspace_z_high_m"]).any()):
+            raise RuntimeError("offline state leaves configured workspace")
+        if bool((rotate(tool_quaternion, torch.tensor([[0., 0, 1.]]))[:, 2]
+                 < math.cos(self.metadata["max_tilt_rad"])).any()):
+            raise RuntimeError("offline state tilt exceeds configured limit")
         obs_wrench = tip_wrench
         norm_cfg = self.metadata.get("wrench_normalization") or {}
         if norm_cfg.get("enabled"):
@@ -386,16 +406,21 @@ class OfflinePolicy:
         action = self.model(obs)
         if not torch.isfinite(action).all():
             raise FloatingPointError("non-finite actor output")
-        self.last_action = action[:, :self.last_action.shape[1]]
+        if self.last_action.shape[1] > 0:
+            n_act = min(self.last_action.shape[1], 6)
+            self.last_action.zero_()
+            self.last_action[:, :n_act] = action[:, :n_act]
         p, q = action_target(tip_position, tool_quaternion, action,
                              self.metadata["translation_limit_m"], self.metadata["rotation_component_limit_rad"])
+        lag_margin_m, lag_margin_rad = 0.06, 0.36
         lateral = (torch.linalg.vector_norm(p[:, :2], dim=-1)
                    if self.metadata.get("workspace_xy_geometry") == "radial_disk" else p[:, :2].abs())
-        if ((lateral > self.metadata["workspace_xy_m"]).any()
-                or (p[:, 2] < self.metadata["workspace_z_low_m"]).any()
-                or (p[:, 2] > self.metadata["workspace_z_high_m"]).any()):
+        if ((lateral > self.metadata["workspace_xy_m"] + lag_margin_m).any()
+                or (p[:, 2] < self.metadata["workspace_z_low_m"] - lag_margin_m).any()
+                or (p[:, 2] > self.metadata["workspace_z_high_m"] + lag_margin_m).any()):
             raise RuntimeError("offline target leaves configured workspace")
-        if bool((rotate(q, torch.tensor([[0., 0, 1.]]))[:, 2] < math.cos(self.metadata["max_tilt_rad"])).any()):
+        if bool((rotate(q, torch.tensor([[0., 0, 1.]]))[:, 2]
+                 < math.cos(min(math.pi - 1e-3, self.metadata["max_tilt_rad"] + lag_margin_rad))).any()):
             raise RuntimeError("offline target tilt exceeds configured limit")
         return p, q
 

@@ -403,9 +403,14 @@ class PlantGroup(ShapeVariation, RoughSurface, HardStartPool, SimulationGroup):
     def load_force(self) -> torch.Tensor:
         if not self.cfg.inserted_load_cost:
             return super().load_force()
-        # 入孔后的轴向力由孔壁承担，按入孔深度削减轴向分量
+        # 入孔后的轴向力由孔壁承担，按入孔深度削减轴向分量（围框外板面不算入孔）
         pos, q, _, _ = self.state()
-        true_tip_z = (pos + rotate(q, self.offset))[:, 2]
+        true_tip = pos + rotate(q, self.offset)
+        true_tip_z = true_tip[:, 2]
+        if self.cfg.shape_randomization:
+            inside = self.geometry.definition.opening_contains(
+                self.geo, self.shape_params, true_tip[:, None, :2])[:, 0]
+            true_tip_z = torch.where(inside, true_tip_z, true_tip_z.clamp_min(0.))
         raw_hole_f = rotate(q, self.raw_wrench[:, :3])
         z_weight = (1.0 + true_tip_z / self.cfg.inserted_load_depth_m).clamp(0.0, 1.0)
         weighted_raw_f = torch.cat((

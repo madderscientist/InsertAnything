@@ -168,8 +168,9 @@ class SixSpring(_HostBase):
         qpos[ids, 3:7] = q
 
     def reset_actuator_state(self, ids: torch.Tensor, nominal_tip: torch.Tensor, q: torch.Tensor) -> None:
-        self.feedback_history[ids] = torch.cat(
-            (nominal_tip, q, torch.zeros(len(ids), 6, device=self.device)), -1).unsqueeze(1)
+        wrench0 = (self.sensor_bias(q, ids) if self.admittance is not None
+                   else torch.zeros(len(ids), 6, device=self.device))
+        self.feedback_history[ids] = torch.cat((nominal_tip, q, wrench0), -1).unsqueeze(1)
         self.held_wrench.index_fill_(0, ids, 0)
         if self.admittance is not None:
             self.admittance.reset(ids)
@@ -273,9 +274,14 @@ class SixSpring(_HostBase):
 
         self.tick.add_(1)
         wall_f = self.wall_friction_force(pos, q, force[:, 2], self.mass[:, 0] * v[:, 2])
-        self.applied_wrench[:, :3].copy_(torch.cat((force[:, :2], (force[:, 2] + wall_f).unsqueeze(-1)), -1))
-        arm = r_ct - rotate(q, self.com_local) if cfg.tip_com else r_ct
-        self.applied_wrench[:, 3:].copy_(moment_tip + torch.linalg.cross(arm, force))
+        wall_vec = torch.zeros_like(force)
+        wall_vec[:, 2] = wall_f
+        self.applied_wrench[:, :3].copy_(force + wall_vec)
+        com_world = rotate(q, self.com_local) if cfg.tip_com else torch.zeros_like(r_ct)
+        # 孔壁摩擦作用于真实尖端 offset，驱动力作用于控制器名义尖端 r_ct，均换算到刚体质心 com_world
+        self.applied_wrench[:, 3:].copy_(
+            moment_tip + torch.linalg.cross(r_ct - com_world, force)
+            + torch.linalg.cross(rotate(q, self.offset) - com_world, wall_vec))
 
     def advance_physics(self) -> None:
         if self.admittance is None:
