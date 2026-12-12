@@ -726,6 +726,95 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             with self.assertRaises(TrainingStopped):
                 restored.save("unused")
 
+    def test_recurrent_mini_batches_shuffle_envs_with_exact_spatial_replay(self):
+        from rsl_rl.storage import RolloutStorage
+
+        from insertion.model import DEFAULT_ACTION_BOUND, GSDE_DISTRIBUTION, INSERTION_OBS_ENCODING, SkipRNNModel
+        from insertion.ppo import SmoothPPO
+        from insertion.spatial_memory import HEIGHT_TARGET
+
+        torch.set_num_threads(1)
+        torch.manual_seed(7)
+        num_envs, steps, mini_batches = 40, 16, 4
+        obs_groups = {"actor": ["actor"], "critic": ["critic"]}
+        sample = TensorDict({
+            "actor": torch.zeros(num_envs, 13),
+            "critic": torch.zeros(num_envs, 20),
+            "free_air": torch.ones(num_envs, 1),
+            "noise_scale": torch.ones(num_envs, 1),
+            "phase": torch.zeros(num_envs, 1, dtype=torch.long),
+            "wrench_scale": torch.ones(num_envs, 6),
+            HEIGHT_TARGET: torch.zeros(num_envs, 9),
+        }, [num_envs])
+        actor = SkipRNNModel(
+            sample, obs_groups, "actor", 6,
+            hidden_dims=(32, 16), activation="elu", obs_normalization=False,
+            rnn_type="gru", rnn_hidden_dim=32, rnn_num_layers=1,
+            spatial_memory=True, obs_encoding=INSERTION_OBS_ENCODING,
+            action_bound=DEFAULT_ACTION_BOUND,
+            distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.3,
+                              "std_range": (0.02, 1.0), "resample_steps": 5},
+        )
+        critic = SkipRNNModel(
+            sample, obs_groups, "critic", 1,
+            hidden_dims=(32, 16), activation="elu", obs_normalization=True,
+            rnn_type="gru", rnn_hidden_dim=32, rnn_num_layers=2,
+        )
+        storage = RolloutStorage("rl", num_envs, steps, sample, [6])
+        alg = SmoothPPO(
+            actor, critic, storage, num_learning_epochs=2, num_mini_batches=mini_batches,
+            learning_rate=1e-4, schedule="adaptive", desired_kl=0.008,
+            smooth_coef=0.0125, phase_coef=0.1, height_coef=0.1,
+            target_std=0.2, std_lr_scale=0.8, device="cpu",
+        )
+
+        # 先跑一步让隐状态与空间网格进入非零初始状态
+        warm = sample.clone()
+        warm["actor"] = torch.randn(num_envs, 13) * 0.02
+        warm["critic"] = torch.randn(num_envs, 20)
+        with torch.inference_mode():
+            actor(warm, stochastic_output=True)
+            critic(warm)
+            for _ in range(steps):
+                obs = sample.clone()
+                obs["actor"] = torch.randn(num_envs, 13) * 0.02
+                obs["critic"] = torch.randn(num_envs, 20)
+                obs["free_air"] = (torch.rand(num_envs, 1) > 0.5).float()
+                obs["phase"] = torch.randint(0, 4, (num_envs, 1))
+                obs[HEIGHT_TARGET] = torch.randn(num_envs, 9) * 0.01
+                alg.act(obs)
+                rewards = torch.randn(num_envs)
+                dones = (torch.rand(num_envs) < 0.08).to(torch.uint8)
+                alg.process_env_step(obs, rewards, dones, {})
+            alg.compute_returns(sample)
+
+        # 验证跨形状混合与零更新回放精确等价（含空间网格与中途 reset）
+        seen_first_epoch = []
+        max_zero_update_kl = 0.0
+        with torch.no_grad():
+            for idx, (envs, batch) in enumerate(alg._recurrent_mini_batches()):
+                if idx < mini_batches:
+                    seen_first_epoch.append(envs)
+                    # 每个 minibatch 不应只包含单一连续块（原顺序切片下块号仅有 1 种）
+                    blocks = set((envs // (num_envs // 5)).tolist())
+                    self.assertGreaterEqual(len(blocks), 3)
+                assert alg.spatial_start is not None and batch.observations is not None
+                assert batch.old_distribution_params is not None
+                grid, coarse = alg.spatial_start
+                batch.observations.set_non_tensor(
+                    "spatial_rollout", (grid[envs], coarse[envs], alg.storage.dones[:, envs, 0].bool()))
+                alg.actor(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[0],
+                          stochastic_output=True)
+                kl = alg.actor.get_kl_divergence(
+                    batch.old_distribution_params, alg.actor.output_distribution_params).mean().item()
+                max_zero_update_kl = max(max_zero_update_kl, kl)
+        self.assertEqual(sorted(torch.cat(seen_first_epoch).tolist()), list(range(num_envs)))
+        self.assertLess(max_zero_update_kl, 1e-6)
+
+        # 完整执行一次含空间记忆、阶段头、平滑正则的更新
+        losses = alg.update()
+        self.assertTrue(all(np.isfinite(v) for v in losses.values()))
+
 
 if __name__ == "__main__":
     unittest.main()

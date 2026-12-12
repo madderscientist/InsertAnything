@@ -6,7 +6,8 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 from rsl_rl.algorithms import PPO
-from rsl_rl.utils import unpad_trajectories
+from rsl_rl.storage import RolloutStorage
+from rsl_rl.utils import split_and_pad_trajectories, unpad_trajectories
 
 from ..spatial_memory import HEIGHT_TARGET, REPLAY
 
@@ -14,6 +15,21 @@ WRENCH_SLICE = slice(7, 13)
 SMOOTH_PPO = "insertion.ppo:SmoothPPO"
 DEFAULT_ACTOR_MIN_LR = 1e-5
 PHASES = 4
+
+
+def _flatten_hidden_states(saved, last_was_done: torch.Tensor) -> list[torch.Tensor] | None:
+    if saved is None:
+        return None
+    return [state.permute(2, 0, 1, 3)[last_was_done].transpose(1, 0).contiguous() for state in saved]
+
+
+def _select_hidden_states(
+    flattened: list[torch.Tensor] | None, traj_idx: torch.Tensor,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    if flattened is None:
+        return None
+    selected = [state[:, traj_idx, :] for state in flattened]
+    return selected[0] if len(selected) == 1 else (selected[0], selected[1])
 
 
 class SmoothPPO(PPO):
@@ -219,24 +235,75 @@ class SmoothPPO(PPO):
         weight = unpad_trajectories(free, batch.masks)
         return ((mean - clean_mean).square().sum(-1, keepdim=True) * weight).sum() / weight.sum().clamp_min(1.)
 
+    def _recurrent_mini_batches(self):
+        # 整轮只切分填充一次，每个 epoch 对环境维随机打乱（成组算法按整组打乱保持组内基线对消），避免按形状顺序连续更新
+        storage = self.storage
+        assert storage.distribution_params is not None
+        size = storage.num_envs // self.num_mini_batches
+        padded_obs, masks = split_and_pad_trajectories(storage.observations, storage.dones)
+        dones = storage.dones.squeeze(-1)
+        last_was_done = torch.zeros_like(dones, dtype=torch.bool)
+        last_was_done[1:] = dones[:-1].bool()
+        last_was_done[0] = True
+        last_was_done = last_was_done.permute(1, 0)
+        hidden_a = _flatten_hidden_states(storage.saved_hidden_state_a, last_was_done)
+        hidden_c = _flatten_hidden_states(storage.saved_hidden_state_c, last_was_done)
+        counts = last_was_done.sum(dim=1)
+        offsets = counts.cumsum(0) - counts
+        total_traj = int(masks.shape[1])
+        traj_arange = torch.arange(total_traj, device=self.device)
+        group_size = int(getattr(self, "group_size", 0))
+        block = (group_size if (group_size > 1 and size % group_size == 0 and storage.num_envs % group_size == 0)
+                 else 1)
+        block_arange = torch.arange(block, device=self.device) if block > 1 else None
+        for _ in range(self.num_learning_epochs):
+            if block_arange is not None:
+                group_perm = torch.randperm(storage.num_envs // block, device=self.device)
+                perm = (group_perm.unsqueeze(1) * block + block_arange).reshape(-1)
+            else:
+                perm = torch.randperm(storage.num_envs, device=self.device)
+            perm_counts = counts[perm]
+            perm_cum = perm_counts.cumsum(0)
+            traj_perm = traj_arange - torch.repeat_interleave(
+                perm_cum - perm_counts - offsets[perm], perm_counts, output_size=total_traj)
+            bounds = [0] + perm_cum[size - 1 :: size].tolist()
+            for i in range(self.num_mini_batches):
+                envs = perm[i * size:(i + 1) * size]
+                trajs = traj_perm[bounds[i]:bounds[i + 1]]
+                yield envs, RolloutStorage.Batch(
+                    observations=padded_obs[:, trajs],
+                    actions=storage.actions[:, envs],
+                    values=storage.values[:, envs],
+                    advantages=storage.advantages[:, envs],
+                    returns=storage.returns[:, envs],
+                    old_actions_log_prob=storage.actions_log_prob[:, envs],
+                    old_distribution_params=tuple(p[:, envs] for p in storage.distribution_params),
+                    hidden_states=(_select_hidden_states(hidden_a, trajs), _select_hidden_states(hidden_c, trajs)),
+                    masks=masks[:, trajs],
+                )
+
     def update(self) -> dict[str, float]:
         totals = {"value": 0., "surrogate": 0., "entropy": 0., "smooth": 0., "kl": 0.,
                   "phase": 0., "phase_accuracy": 0., "stiffness": 0., "stiffness_residual": 0.}
         recurrent = self.actor.is_recurrent or self.critic.is_recurrent
-        generator = (self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
-                     if recurrent
-                     else self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs))
         size = self.storage.num_envs // self.num_mini_batches
+        if recurrent:
+            batches = self._recurrent_mini_batches()
+        else:
+            batches = (
+                (slice(index % self.num_mini_batches * size, (index % self.num_mini_batches + 1) * size), batch)
+                for index, batch in enumerate(
+                    self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs))
+            )
         if self.spatial_start is not None:
             totals.update(height=0., height_mae_mm=0.)
         if self.target_entropy is not None:
             totals["entropy_alpha"] = 0.
         updates = 0
-        for index, batch in enumerate(generator):
+        for envs, batch in batches:
             assert (batch.observations is not None and batch.advantages is not None
                     and batch.actions is not None and batch.old_actions_log_prob is not None
                     and batch.old_distribution_params is not None)
-            envs = slice(index % self.num_mini_batches * size, (index % self.num_mini_batches + 1) * size)
             if self.spatial_start is not None:
                 grid, coarse = self.spatial_start
                 batch.observations.set_non_tensor(REPLAY, (grid[envs], coarse[envs], self.storage.dones[:, envs, 0].bool()))
@@ -347,8 +414,8 @@ class SmoothPPO(PPO):
                 self.learning_rate = min(1e-2, self.learning_rate * 1.5)
         return False
 
-    def extra_losses(self, batch, distribution_params, envs: slice) -> dict[str, torch.Tensor]:
-        """子类附加的已加权损失，按名称计入总损失与日志；envs 为本小批次的环境切片"""
+    def extra_losses(self, batch, distribution_params, envs: slice | torch.Tensor) -> dict[str, torch.Tensor]:
+        """子类附加的已加权损失，按名称计入总损失与日志；envs 为本小批次的环境索引"""
         del batch, distribution_params, envs
         return {}
 
