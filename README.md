@@ -88,6 +88,26 @@ micromamba run -n mj python export_policy.py runs/continuous_dual/checkpoint.pt 
 ```
 
 
+### 外部 Agent 插孔测试（HTTP + Viser）
+
+[agent_test](./agent_test/README.md) 独立运行满难度仿真，不需要 checkpoint。Agent 的观测和动作以标定 TCP 为参考，13 维观测沿用策略传感误差，夹爪相机提供无附加噪声的 RGB 和内外参。
+
+```bash
+MUJOCO_GL=egl micromamba run -n mj python -m agent_test.server --actuator six_spring --hz 10
+```
+
+Agent 访问 8080，`POST /step` 请求排队执行。单步 `action` 返回该步观测，[多步 `actions`](./agent_test/README.md#一次规划多步) 按顺序返回每步的完整观测。Remote SSH 转发 8081 即可在浏览器旁观。`--no-camera` 和 `--no-viser` 分别关闭 Agent 视觉和旁观界面。
+
+**Agent Prompt（上面命令的默认 `dual` 任务）**。其它形状、无视觉对照和策略提示见 [完整 Prompt](./agent_test/README.md#可直接给-agent-的-prompt)。
+
+```text
+请实际操作 http://127.0.0.1:8080，将双脚插头同时插入两侧槽，中间槽是干扰项。只用本轮接口观测，不看源码或 Viser。只做一个回合，先空 POST /reset 一次，之后 POST /step，JSON 为 {"action":[dx,dy,dz,rx,ry,rz]}。
+严格看一步走一步：每次读取最新响应后，由你决定下一步六个数。可以用代码分析观测，但不得自动生成动作、循环发送、批量或预提交。每次工具调用最多发一个动作。
+position_error_m 是目标减标定 TCP（米），orientation_error_quat 是孔系到观测 TCP 系的四元数（wxyz）。force_n、moment_nm 是工具所受外力和绕 TCP 的力矩（N、N·m）。均有误差。解码 rgb_png_base64 查看夹爪图像，camera.K 是内参，camera.T_tcp_from_camera 将相机坐标变到 TCP 系（米）。
+动作是 TCP 局部柔顺目标偏移，-Z 朝插入端；平移每单位 1 mm，旋转向量每单位 0.5°。10 Hz 下每次动作执行 5 个 20 ms 步，每步相对实测位姿重新设目标，不保证实际位移。
+限时 16 秒仿真时间。达到目标深度后需继续发动作维持 0.6 秒，思考时仿真暂停。每步检查 done，为真立即停止，不再重置。仅 reason=success 表示成功，报告终止原因、仿真时间和动作数。
+```
+
 ### 局部空间隐状态实验
 
 以下命令使用 8 秒回合、双卡 PPO 和局部高度监督，从新目录训练；与 `--search-map` 互斥。
