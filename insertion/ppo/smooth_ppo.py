@@ -38,7 +38,8 @@ class SmoothPPO(PPO):
     def __init__(self, actor, critic, *args, smooth_coef: float = 0.0, smooth_force_std: float = 0.5,
                  smooth_moment_std: float = 0.05, phase_coef: float = 0.0, phase_learning_rate: float = 1e-3,
                  height_coef: float = 0.0, stiffness_coef: float = 0.0, stiffness_learning_rate: float = 1e-3,
-                 actor_min_lr: float = DEFAULT_ACTOR_MIN_LR, critic_learning_rate: float | Literal["actor"] = "actor",
+                 actor_min_lr: float = DEFAULT_ACTOR_MIN_LR, actor_max_lr: float = 1e-2,
+                 critic_learning_rate: float | Literal["actor"] = "actor",
                  target_std: float | None = None, entropy_dual_lr: float = 1e-4, entropy_dual_rho: float = 0.01,
                  entropy_alpha_max: float = 0.05, std_lr_scale: float = 1.0,
                  **kwargs) -> None:
@@ -48,8 +49,8 @@ class SmoothPPO(PPO):
         # TF32 下 rollout 逐步推理与更新时整段推理的误差经 GRU 累积，旧策略概率失真
         torch.backends.cudnn.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = False
-        if not 0 < actor_min_lr <= 1e-2:
-            raise ValueError("actor_min_lr must be in (0, 1e-2]")
+        if not 0 < actor_min_lr <= actor_max_lr <= 1e-1:
+            raise ValueError("actor_min_lr and actor_max_lr must satisfy 0 < min <= max <= 1e-1")
         if not math.isfinite(std_lr_scale) or not 0 < std_lr_scale <= 1.0:
             raise ValueError("std_lr_scale must be finite and in (0, 1]")
         if not (math.isfinite(entropy_dual_lr) and entropy_dual_lr >= 0
@@ -71,7 +72,8 @@ class SmoothPPO(PPO):
         if not math.isfinite(height_coef) or height_coef < 0:
             raise ValueError("height_coef must be finite and nonnegative")
         self.smooth_coef = smooth_coef
-        self.actor_min_lr = actor_min_lr
+        self.actor_min_lr = float(actor_min_lr)
+        self.actor_max_lr = float(actor_max_lr)
         self.smooth_std = torch.tensor([smooth_force_std] * 3 + [smooth_moment_std] * 3, device=self.device)
         self.phase_coef = phase_coef
         self.stiffness_coef = stiffness_coef
@@ -528,12 +530,16 @@ class SmoothPPO(PPO):
 
     def adapt_learning_rate(self, kl_mean: torch.Tensor, updates: int) -> bool:
         """按本批跨卡平均 KL 调整学习率（由 rank 0 广播）；返回 True 则提前结束本轮更新"""
-        del updates
         if self.gpu_global_rank == 0:
-            if kl_mean > self.desired_kl * 2.0:
+            kl_val = float(kl_mean.item())
+            if not math.isfinite(kl_val) or kl_val > self.desired_kl * 5.0:
+                # 触发熔断早停时加倍降速，防止 batch 0 上升 + batch 1 早停锁死在高 LR
+                self.learning_rate = max(self.actor_min_lr, self.learning_rate / 2.0)
+            elif kl_val > self.desired_kl * 2.0:
                 self.learning_rate = max(self.actor_min_lr, self.learning_rate / 1.5)
-            elif 0.0 < kl_mean < self.desired_kl / 2.0:
-                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+            elif updates > 0 and 0.0 < kl_val < self.desired_kl / 2.0:
+                # updates == 0 时参数尚未更新，零更新回放的浮点残差 KL 不代表步长过小，禁止虚抬 LR
+                self.learning_rate = min(self.actor_max_lr, self.learning_rate * 1.5)
         return False
 
     def extra_losses(self, batch, distribution_params, envs: slice | torch.Tensor) -> dict[str, torch.Tensor]:

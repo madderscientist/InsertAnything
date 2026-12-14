@@ -1126,6 +1126,16 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             GSDEDistribution(6, temporal_mode="block", gate_enter_force=0.20)
 
+        # 8) batch 0 (updates == 0) 零更新浮点残差 KL 禁止虚抬 LR；超 5×desired_kl 熔断时加倍降速避免死循环
+        alg.learning_rate = 1e-3
+        alg.actor_max_lr = 1.2e-3
+        alg.adapt_learning_rate(torch.tensor(1e-12), updates=0)
+        self.assertAlmostEqual(alg.learning_rate, 1e-3)
+        alg.adapt_learning_rate(torch.tensor(1e-12), updates=1)
+        self.assertAlmostEqual(alg.learning_rate, 1.2e-3)
+        alg.adapt_learning_rate(torch.tensor(0.5), updates=1)
+        self.assertAlmostEqual(alg.learning_rate, 6e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

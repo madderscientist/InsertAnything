@@ -139,10 +139,14 @@ def search_runner(args: argparse.Namespace) -> dict:
         if getattr(args, "gsde_max_rho", None) is not None:
             dist_cfg["max_rho"] = args.gsde_max_rho
     runner["actor"]["distribution_cfg"] = dist_cfg
+    actor_max_lr = getattr(args, "actor_max_lr", None)
+    if actor_max_lr is None:
+        actor_max_lr = 1e-3 if getattr(args, "spatial_memory", False) else 1e-2
     runner["algorithm"].update(num_mini_batches=args.mini_batches,
                                phase_coef=args.phase_coef, phase_learning_rate=args.phase_lr,
                                stiffness_coef=getattr(args, "stiffness_coef", 0.),
                                actor_min_lr=getattr(args, "actor_min_lr", DEFAULT_ACTOR_MIN_LR),
+                               actor_max_lr=actor_max_lr,
                                critic_learning_rate=getattr(args, "critic_lr", "actor"),
                                target_std=getattr(args, "target_std", None) or None,
                                std_lr_scale=getattr(args, "std_lr_scale", 1.0))
@@ -176,6 +180,8 @@ def main() -> None:
     parser.add_argument("--critic-rnn-layers", type=int, help="override the critic minGRU depth independently")
     parser.add_argument("--actor-min-lr", type=float, default=DEFAULT_ACTOR_MIN_LR,
                         help="lower bound for the actor KL learning-rate schedule")
+    parser.add_argument("--actor-max-lr", type=float,
+                        help="upper bound for the actor KL learning-rate schedule (default: 1e-3 spatial, 1e-2 pure GRU)")
     parser.add_argument("--critic-lr", type=parse_critic_lr, default="actor", metavar="RATE|actor",
                         help="follow the actor KL schedule (default), or specify a fixed critic learning rate")
     parser.add_argument("--target-std", type=float, default=0.20,
