@@ -1,5 +1,6 @@
 """循环 PPO + 空中力旋量观测平滑正则、阶段/刚度/高度辅助头，支持子类经钩子扩展算法"""
 
+import logging
 import math
 from typing import Any, Literal
 
@@ -9,6 +10,7 @@ from rsl_rl.algorithms import PPO
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import split_and_pad_trajectories, unpad_trajectories
 
+from ..model import AR1_REPLAY
 from ..spatial_memory import HEIGHT_TARGET, REPLAY
 
 WRENCH_SLICE = slice(7, 13)
@@ -75,6 +77,8 @@ class SmoothPPO(PPO):
         self.stiffness_coef = stiffness_coef
         self.height_coef = height_coef
         self.spatial_start = None
+        self.ar1_start_u: torch.Tensor | None = None
+        self.ar1_rho: torch.Tensor | None = None
         self.memory: torch.Tensor | None = None
         self.entropy_dual_lr = float(entropy_dual_lr)
         self.entropy_dual_rho = float(entropy_dual_rho)
@@ -117,6 +121,13 @@ class SmoothPPO(PPO):
         self.adaptive_scales = tuple(adaptive_scales)
         self.num_adaptive_groups = len(self.adaptive_scales)
         self.fixed_rates = [g["lr"] for g in self.optimizer.param_groups[self.num_adaptive_groups:]]
+        if dist is not None and hasattr(dist, "temporal_mode"):
+            gate = getattr(dist, "gate", None)
+            logging.info(
+                "gSDE distribution active: temporal_mode=%s, resample_steps=%s, max_rho=%.4f, gate_mode=%s",
+                dist.temporal_mode, getattr(dist, "resample_steps", None),
+                float(getattr(dist, "max_rho", 0.0)), getattr(gate, "gate_mode", "none"),
+            )
 
     def set_target_std(self, target_std: float | None) -> None:
         if target_std is None:
@@ -203,7 +214,24 @@ class SmoothPPO(PPO):
             spatial.initialize(obs["actor"])
             with torch.inference_mode(False):
                 self.spatial_start = (spatial.flat_grid.clone(), spatial.coarse.clone())
-        return super().act(obs)
+        dist = getattr(self._raw_actor, "distribution", None)
+        is_ar1 = getattr(dist, "temporal_mode", "block") == "ar1"
+        if is_ar1 and self.storage.step == 0:
+            assert dist is not None
+            n = obs["actor"].shape[0]
+            with torch.inference_mode(False):
+                start_u = (dist.prev_u.clone()
+                           if dist.prev_u is not None and dist.prev_u.shape == (n, dist.output_dim)
+                           else torch.zeros((n, dist.output_dim), dtype=obs["actor"].dtype, device=self.device))
+                self.ar1_start_u = start_u
+                steps = self.storage.num_transitions_per_env
+                if self.ar1_rho is None or self.ar1_rho.shape[:2] != (steps, n) or self.ar1_rho.device != self.device:
+                    self.ar1_rho = torch.zeros(steps, n, 1, dtype=obs["actor"].dtype, device=self.device)
+        actions = super().act(obs)
+        if is_ar1:
+            assert dist is not None and self.ar1_rho is not None and dist.last_rho is not None
+            self.ar1_rho[self.storage.step].copy_(dist.last_rho)
+        return actions
 
     def process_env_step(self, obs, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
         del obs
@@ -295,10 +323,18 @@ class SmoothPPO(PPO):
                 for index, batch in enumerate(
                     self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs))
             )
+        if self.ar1_start_u is not None and not recurrent:
+            raise ValueError("AR(1) gSDE requires recurrent trajectory batches")
         if self.spatial_start is not None:
             totals.update(height=0., height_mae_mm=0.)
+        ar1_accum: torch.Tensor | None = None
+        if self.ar1_start_u is not None:
+            # 整轮跨卡无偏累加 [kl_f_sum, kl_f_cnt, kl_s_sum, kl_s_cnt, rho_sum, step_cnt, fine_cnt,
+            #   rho_cnt_sum, phys_cnt_cnt, rho_air_sum, phys_air_cnt, log_bstd_sum, bstd_sum, cent_sum, dim_cnt]
+            ar1_accum = torch.zeros(15, dtype=torch.float64, device=self.device)
         if self.target_entropy is not None:
             totals["entropy_alpha"] = 0.
+        dist = getattr(self._raw_actor, "distribution", None)
         updates = 0
         for envs, batch in batches:
             assert (batch.observations is not None and batch.advantages is not None
@@ -307,6 +343,12 @@ class SmoothPPO(PPO):
             if self.spatial_start is not None:
                 grid, coarse = self.spatial_start
                 batch.observations.set_non_tensor(REPLAY, (grid[envs], coarse[envs], self.storage.dones[:, envs, 0].bool()))
+            rho_mb = None
+            if self.ar1_start_u is not None:
+                assert self.ar1_rho is not None
+                rho_mb = self.ar1_rho[:, envs]
+                batch.observations.set_non_tensor(
+                    AR1_REPLAY, (batch.actions, rho_mb, self.ar1_start_u[envs], self.storage.dones[:, envs, 0].bool()))
             if self.normalize_advantage_per_mini_batch:
                 with torch.no_grad():
                     batch.advantages = (batch.advantages - batch.advantages.mean()) / (batch.advantages.std() + 1e-8)
@@ -314,26 +356,68 @@ class SmoothPPO(PPO):
                        stochastic_output=True)
             actions_log_prob = self.actor.get_output_log_prob(batch.actions)
             distribution_params = self.actor.output_distribution_params
-            entropy = self.actor.output_entropy
-            clean_mean = self.actor.output_mean
+            # smooth_loss 与 target_std 均须作用于确定性基础分布 (μ, σ)，不可混入条件均值 m 或创新尺度 √(1-ρ²)σ
+            base_mean = getattr(dist, "base_mean", None)
+            clean_mean = self.actor.output_mean if base_mean is None else base_mean
+            entropy = dist.base_entropy if dist is not None and hasattr(dist, "base_entropy") else self.actor.output_entropy
+            cond_entropy = self.actor.output_entropy
 
+            kl_step: torch.Tensor | None = None
+            kl_stop = False
             if self.desired_kl is not None and self.schedule == "adaptive":
                 with torch.inference_mode():
-                    kl_mean = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params).mean()
+                    kl_step = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)
+                    kl_mean = kl_step.mean()
                     if self.is_multi_gpu:
                         torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
                         kl_mean /= self.gpu_world_size
-                    totals["kl"] += kl_mean.item()
+                    kl_val = kl_mean.item()
+                    kl_bad = not math.isfinite(kl_val) or kl_val > self.desired_kl * 5.0
+                    if math.isfinite(kl_val):
+                        totals["kl"] += kl_val
                     stop = self.adapt_learning_rate(kl_mean, updates)
                     if self.is_multi_gpu:
                         lr_tensor = torch.tensor(self.learning_rate, device=self.device)
                         torch.distributed.broadcast(lr_tensor, src=0)
                         self.learning_rate = lr_tensor.item()
                     self.apply_adaptive_rate()
-                    if stop:
-                        break
+                    kl_stop = stop or kl_bad
 
-            ratio = torch.exp(actions_log_prob - batch.old_actions_log_prob.squeeze(-1))
+            if ar1_accum is not None and rho_mb is not None:
+                assert batch.masks is not None
+                with torch.inference_mode():
+                    if kl_step is None:
+                        kl_step = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)
+                    rho_2d = rho_mb.squeeze(-1)
+                    fine = rho_2d <= 0.1 * max(float(getattr(dist, "max_rho", 0.0)), 1e-6)
+                    search = ~fine
+                    free_air = unpad_trajectories(batch.observations["free_air"], batch.masks).squeeze(-1) > 0.5
+                    phys_cnt = ~free_air
+                    base_std = getattr(dist, "base_std", None)
+                    finite_kl = torch.isfinite(kl_step)
+                    ar1_accum[0] += torch.where(fine & finite_kl, kl_step, 0.0).sum(dtype=torch.float64)
+                    ar1_accum[1] += (fine & finite_kl).sum(dtype=torch.float64)
+                    ar1_accum[2] += torch.where(search & finite_kl, kl_step, 0.0).sum(dtype=torch.float64)
+                    ar1_accum[3] += (search & finite_kl).sum(dtype=torch.float64)
+                    ar1_accum[4] += rho_2d.sum(dtype=torch.float64)
+                    ar1_accum[5] += float(rho_2d.numel())
+                    ar1_accum[6] += fine.sum(dtype=torch.float64)
+                    ar1_accum[7] += (rho_2d * phys_cnt).sum(dtype=torch.float64)
+                    ar1_accum[8] += phys_cnt.sum(dtype=torch.float64)
+                    ar1_accum[9] += (rho_2d * free_air).sum(dtype=torch.float64)
+                    ar1_accum[10] += free_air.sum(dtype=torch.float64)
+                    if base_std is not None:
+                        ar1_accum[11] += base_std.clamp_min(1e-8).log().sum(dtype=torch.float64)
+                        ar1_accum[12] += base_std.sum(dtype=torch.float64)
+                        ar1_accum[14] += float(base_std.numel())
+                    ar1_accum[13] += cond_entropy.sum(dtype=torch.float64)
+
+            if kl_stop:
+                # 跨卡一致拦截异常高/非有限 KL 批次，跳过反传避免污染策略参数
+                break
+
+            log_ratio = (actions_log_prob - batch.old_actions_log_prob.squeeze(-1)).clamp(-20.0, 20.0)
+            ratio = torch.exp(log_ratio)
             advantages = batch.advantages.squeeze(-1)
             surrogate_loss = torch.max(
                 -advantages * ratio,
@@ -384,8 +468,17 @@ class SmoothPPO(PPO):
             loss.backward()
             if self.is_multi_gpu:
                 self.reduce_parameters()
-            nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-            nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+            actor_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+            critic_norm = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+            grad_bad = torch.tensor(
+                0 if (bool(torch.isfinite(actor_norm)) and bool(torch.isfinite(critic_norm))) else 1,
+                dtype=torch.int32, device=self.device)
+            if self.is_multi_gpu:
+                torch.distributed.all_reduce(grad_bad, op=torch.distributed.ReduceOp.MAX)
+            if int(grad_bad.item()) > 0:
+                self.optimizer.zero_grad()
+                logging.warning("Skipping optimizer step due to non-finite gradient norm.")
+                continue
             self.optimizer.step()
             updates += 1
 
@@ -398,10 +491,34 @@ class SmoothPPO(PPO):
             totals["stiffness"] += stiffness.item()
             totals["stiffness_residual"] += stiffness_residual.item()
         self.spatial_start = None
+        self.ar1_start_u = None
         totals = self.finish_update(totals)
         self.storage.clear()
         batch_slots = self.num_learning_epochs * self.num_mini_batches
-        return {key: value / max(1, updates if key in ("kl", "entropy_alpha") else batch_slots)
+        result = {key: value / max(1, updates if key in ("kl", "entropy_alpha") else batch_slots)
+                  for key, value in totals.items()}
+        if ar1_accum is not None:
+            if self.is_multi_gpu:
+                torch.distributed.all_reduce(ar1_accum, op=torch.distributed.ReduceOp.SUM)
+            a = ar1_accum.cpu().tolist()
+            result.update(
+                kl_fine=a[0] / max(1.0, a[1]),
+                kl_search=a[2] / max(1.0, a[3]),
+                ar1_rho=a[4] / max(1.0, a[5]),
+                ar1_fine_frac=a[6] / max(1.0, a[5]),
+                ar1_rho_contact=a[7] / max(1.0, a[8]),
+                ar1_rho_air=a[9] / max(1.0, a[10]),
+                base_std_geo=math.exp(a[11] / max(1.0, a[14])) if a[14] > 0 else 0.0,
+                base_std=a[12] / max(1.0, a[14]),
+                cond_entropy=a[13] / max(1.0, a[5]),
+            )
+        return result
+        totals = self.finish_update(totals)
+        self.storage.clear()
+        batch_slots = self.num_learning_epochs * self.num_mini_batches
+        per_update_keys = ("kl", "entropy_alpha", "ar1_rho", "ar1_fine_frac", "base_std",
+                           "cond_entropy", "kl_search", "kl_fine")
+        return {key: value / max(1, updates if key in per_update_keys else batch_slots)
                 for key, value in totals.items()}
 
     def adapt_learning_rate(self, kl_mean: torch.Tensor, updates: int) -> bool:

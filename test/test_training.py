@@ -815,6 +815,304 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         losses = alg.update()
         self.assertTrue(all(np.isfinite(v) for v in losses.values()))
 
+    def test_ar1_gsde_contact_gate_hysteresis_and_preload_protection(self):
+        from insertion.model import AR1ContactGate
+
+        gate = AR1ContactGate(24.0 / 26.0)
+        # env 0: 自由空间开局（0.10 静态零偏）；env 1: 真机首帧力矩预载；env 2: 仿真 hard_start（首帧 0，第 1 帧刷出预载）
+        obs0 = torch.zeros(3, 13)
+        obs0[0, 7] = 0.10
+        obs0[1, 10] = 0.40  # 纯力矩预载 > 0.30
+        obs0[2, 7] = 0.08
+        # 初始化窗口前 2 帧严格 ρ=0
+        torch.testing.assert_close(gate.step(obs0), torch.zeros(3, 1))
+        obs1 = obs0.clone()
+        obs1[2, 7] = 0.55  # 仿真第 1 帧传感器刷出真实 hard_start 接触力
+        torch.testing.assert_close(gate.step(obs1), torch.zeros(3, 1))
+        # 第 2 帧：env 0 确认自由空间进入 max_rho；env 1/2 均停留在精调态 ρ=0 且预载未被当作零偏
+        rho2 = gate.step(obs1)
+        self.assertAlmostEqual(float(rho2[0, 0]), 24.0 / 26.0, places=5)
+        self.assertAlmostEqual(float(rho2[1, 0]), 0.0, places=5)
+        self.assertAlmostEqual(float(rho2[2, 0]), 0.0, places=5)
+        assert gate.tare_valid is not None
+        self.assertEqual(gate.tare_valid.tolist(), [True, False, False])
+
+        # env 0 触板（ΔF = 0.25 > 0.14）：enter_rate=1.0 首帧立即归零
+        obs_contact = obs1.clone()
+        obs_contact[0, 7] = 0.35
+        self.assertAlmostEqual(float(gate.step(obs_contact)[0, 0]), 0.0, places=5)
+        # 滞回带（ΔF = 0.11 ∈ [0.09, 0.14]）：维持接触态 ρ=0
+        obs_hyst = obs1.clone()
+        obs_hyst[0, 7] = 0.21
+        self.assertAlmostEqual(float(gate.step(obs_hyst)[0, 0]), 0.0, places=5)
+
+        # 卸载确认：需连续 3 帧低残差才退出接触态，第 1/2 帧仍停在接触态 ρ=0
+        obs_free = torch.zeros(3, 13)
+        obs_free[0, 7] = 0.10
+        obs_free[1, 7] = 0.04
+        obs_free[2, 7] = 0.05
+        self.assertAlmostEqual(float(gate.step(obs_free)[0, 0]), 0.0, places=5)
+        self.assertAlmostEqual(float(gate.step(obs_free)[0, 0]), 0.0, places=5)
+        # 第 3 帧确认卸载并开始以 exit_rate=0.125 平滑回退（共 8 帧回满 max_rho）
+        rho_exit = gate.step(obs_free)
+        self.assertAlmostEqual(float(rho_exit[0, 0]), 0.125 * 24.0 / 26.0, places=5)
+        self.assertEqual(gate.tare_valid.tolist(), [True, True, True])
+        for _ in range(7):
+            rho_exit = gate.step(obs_free)
+        torch.testing.assert_close(rho_exit, torch.full((3, 1), 24.0 / 26.0), atol=1e-5, rtol=1e-5)
+
+        # 掩码重置只重置 done 环境（回到 init_steps=2 窗口）
+        gate.reset(torch.tensor([True, False, False]))
+        rho_after_reset = gate.step(obs_free)
+        self.assertAlmostEqual(float(rho_after_reset[0, 0]), 0.0, places=5)
+        self.assertAlmostEqual(float(rho_after_reset[1, 0]), 24.0 / 26.0, places=5)
+
+    def test_ar1_gsde_leaf_analytic_gradients_extreme_numerics_and_replay_guard(self):
+        import math
+
+        from insertion.model import GSDEDistribution
+
+        torch.manual_seed(23)
+        T, B, D, A = 6, 3, 8, 6
+        dist = GSDEDistribution(A, init_std=0.3, std_range=(0.02, 1.0), resample_steps=25, temporal_mode="ar1")
+        dist.log_std = torch.nn.Parameter(torch.full((D, A), math.log(0.25)))
+        # 独立叶子均值与特征，精确核对第 t 步条件对数密度对第 t-1 步均值的解析导数（避免共享网络假阳性）
+        mu_leaf = (torch.randn(T, B, A) * 0.5).requires_grad_(True)
+        feat_leaf = torch.randn(T, B, D)
+        actions = torch.randn(T, B, A) * 0.5
+        rho_seq = torch.full((T, B, 1), 24.0 / 26.0)
+        rho_seq[0] = 0.0
+        start_u = torch.zeros(B, A)
+        dones_seq = torch.zeros(T, B, dtype=torch.bool)
+        dones_seq[3, 0] = True  # env 0 在 t=3 结束，t=4 为新回合首帧，对 t=3 梯度必须严格为 0
+
+        dist.update_features(mu_leaf, feat_leaf, ar1_replay=(actions, rho_seq, start_u, dones_seq))
+        logp = dist.log_prob(actions)
+        # 1) 验证正常连续帧 t=2 对 mu[1] 的精确解析梯度：∂log p_2 / ∂μ_1 = -ρ_2 / (σ_1 √(1-ρ_2²)) * ξ_2
+        assert dist.base_std is not None
+        sig = dist.base_std.detach()
+        g_mu_t2 = torch.autograd.grad(logp[2, 1], mu_leaf, retain_graph=True)[0]
+        r2 = float(rho_seq[2, 1, 0])
+        c2 = math.sqrt(1.0 - r2 * r2)
+        v1 = (actions[1, 1] - mu_leaf[1, 1].detach()) / sig[1, 1]
+        m2 = mu_leaf[2, 1].detach() + sig[2, 1] * r2 * v1
+        xi2 = (actions[2, 1] - m2) / (sig[2, 1] * c2)
+        expected_prev = -(r2 / (sig[1, 1] * c2)) * xi2
+        torch.testing.assert_close(g_mu_t2[1, 1], expected_prev, atol=1e-4, rtol=1e-4)
+        self.assertGreater(float(g_mu_t2[1, 1].abs().max()), 1e-2)
+        # 非邻接帧 t=0 梯度必须严格为 0
+        torch.testing.assert_close(g_mu_t2[0, 1], torch.zeros(A))
+
+        # 2) 验证跨 done 边界（env 0, t=4）对上回合末帧 t=3 的梯度严格为 0
+        g_mu_t4_env0 = torch.autograd.grad(logp[4, 0], mu_leaf, retain_graph=True)[0]
+        torch.testing.assert_close(g_mu_t4_env0[3, 0], torch.zeros(A))
+        # 同刻未 reset 的 env 1 在 t=4 对 t=3 梯度非零
+        g_mu_t4_env1 = torch.autograd.grad(logp[4, 1], mu_leaf, retain_graph=False)[0]
+        self.assertGreater(float(g_mu_t4_env1[3, 1].abs().max()), 1e-2)
+
+        # 3) 极端数值稳定性：max_rho=0.98、极端 log_std=-50/+50、大残差下无 NaN/Inf
+        dist_ext = GSDEDistribution(A, init_std=0.02, std_range=(0.02, 1.0), temporal_mode="ar1", max_rho=0.98)
+        dist_ext.log_std = torch.nn.Parameter(torch.cat((torch.full((D // 2, A), -50.0),
+                                                         torch.full((D // 2, A), 50.0)), dim=0))
+        mu_ext = torch.zeros(T, B, A, requires_grad=True)
+        act_ext = torch.full((T, B, A), 20.0)
+        rho_ext = torch.full((T, B, 1), 0.98)
+        dist_ext.update_features(mu_ext, feat_leaf, ar1_replay=(act_ext, rho_ext, start_u, dones_seq))
+        lp_ext = dist_ext.log_prob(act_ext)
+        self.assertTrue(torch.isfinite(lp_ext).all())
+        lp_ext.sum().backward()
+        self.assertTrue(mu_ext.grad is not None and torch.isfinite(mu_ext.grad).all())
+        self.assertTrue(dist_ext.log_std.grad is not None and torch.isfinite(dist_ext.log_std.grad).all())
+
+    def test_ar1_gsde_zero_rho_and_exact_conditional_likelihood_after_param_change(self):
+        import math
+        from torch.distributions import Normal
+        from rsl_rl.storage import RolloutStorage
+
+        from insertion.model import (
+            AR1_REPLAY,
+            DEFAULT_ACTION_BOUND,
+            GSDE_DISTRIBUTION,
+            INSERTION_OBS_ENCODING,
+            GSDEDistribution,
+            SkipRNNModel,
+        )
+        from insertion.ppo import SmoothPPO
+
+        torch.set_num_threads(1)
+        torch.manual_seed(19)
+        num_envs, steps, mini_batches = 16, 20, 2
+        obs_groups = {"actor": ["actor"], "critic": ["critic"]}
+        sample = TensorDict({
+            "actor": torch.zeros(num_envs, 13),
+            "critic": torch.zeros(num_envs, 16),
+            "free_air": torch.ones(num_envs, 1),
+            "noise_scale": torch.ones(num_envs, 1),
+            "phase": torch.zeros(num_envs, 1, dtype=torch.long),
+            "wrench_scale": torch.ones(num_envs, 6),
+        }, [num_envs])
+
+        # 1) 验证 max_rho=0 与逐帧独立 gSDE=1 分布逐位一致
+        actor_iid = SkipRNNModel(
+            sample, obs_groups, "actor", 6,
+            hidden_dims=(32, 16), activation="elu", obs_normalization=False,
+            rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=1,
+            obs_encoding=INSERTION_OBS_ENCODING, action_bound=DEFAULT_ACTION_BOUND,
+            distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.3,
+                              "std_range": (0.02, 1.0), "resample_steps": 1},
+        )
+        actor_z = SkipRNNModel(
+            sample, obs_groups, "actor", 6,
+            hidden_dims=(32, 16), activation="elu", obs_normalization=False,
+            rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=1,
+            obs_encoding=INSERTION_OBS_ENCODING, action_bound=DEFAULT_ACTION_BOUND,
+            distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.3,
+                              "std_range": (0.02, 1.0), "resample_steps": 25,
+                              "temporal_mode": "ar1", "max_rho": 0.0},
+        )
+        actor_z.load_state_dict(actor_iid.state_dict(), strict=True)
+        probe = TensorDict({"actor": torch.randn(num_envs, 13) * 0.02}, [num_envs])
+        with torch.no_grad():
+            actor_iid(probe, stochastic_output=True)
+            actor_z(probe, stochastic_output=True)
+            torch.testing.assert_close(actor_z.output_mean, actor_iid.output_mean)
+            torch.testing.assert_close(actor_z.output_std, actor_iid.output_std)
+
+        # 2) 构建完整 AR(1) 接触门控 SmoothPPO，第 1 轮真实执行 alg.update() 后再采第 2 轮（检验真实跨更新边界）
+        actor = SkipRNNModel(
+            sample, obs_groups, "actor", 6,
+            hidden_dims=(32, 16), activation="elu", obs_normalization=False,
+            rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=1,
+            obs_encoding=INSERTION_OBS_ENCODING, action_bound=DEFAULT_ACTION_BOUND,
+            distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.3,
+                              "std_range": (0.02, 1.0), "resample_steps": 25,
+                              "temporal_mode": "ar1", "gate_mode": "contact"},
+        )
+        critic = SkipRNNModel(
+            sample, obs_groups, "critic", 1,
+            hidden_dims=(32, 16), activation="elu", obs_normalization=True,
+            rnn_type="gru", rnn_hidden_dim=16, rnn_num_layers=2,
+        )
+        storage = RolloutStorage("rl", num_envs, steps, sample, [6])
+        alg = SmoothPPO(
+            actor, critic, storage, num_learning_epochs=2, num_mini_batches=mini_batches,
+            learning_rate=1e-4, schedule="adaptive", desired_kl=0.008,
+            smooth_coef=0.0125, phase_coef=0.1, target_std=0.2, std_lr_scale=0.8, device="cpu",
+        )
+        for roll in range(2):
+            with torch.inference_mode():
+                for t in range(steps):
+                    obs = sample.clone()
+                    obs["actor"] = torch.randn(num_envs, 13) * 0.02
+                    # 第 1 轮后半程保持自由空间以便第 2 轮起点带有非零 prev_u 与非零 rho[0]；第 2 轮后半程触板
+                    in_cnt = (roll == 1 and t >= steps // 2)
+                    if in_cnt:
+                        obs["actor"][:, 7] += 0.5
+                    obs["critic"] = torch.randn(num_envs, 16)
+                    obs["free_air"] = torch.full((num_envs, 1), 0.0 if in_cnt else 1.0)
+                    obs["phase"] = torch.randint(0, 4, (num_envs, 1))
+                    alg.act(obs)
+                    dones = torch.zeros(num_envs, dtype=torch.uint8)
+                    if roll == 1 and t in (4, 5, steps - 1):
+                        dones[0::3] = 1
+                    alg.process_env_step(obs, torch.randn(num_envs), dones, {})
+                alg.compute_returns(sample)
+            if roll == 0:
+                losses0 = alg.update()
+                self.assertTrue(all(np.isfinite(v) for v in losses0.values()))
+
+        assert alg.ar1_start_u is not None and alg.ar1_rho is not None
+        self.assertGreater(float(alg.ar1_start_u.abs().max()), 1e-3)
+        self.assertGreater(float(alg.ar1_rho[0].max()), 0.8)  # 跨更新边界首帧 rho 非零
+        self.assertAlmostEqual(float(alg.ar1_rho.min()), 0.0, places=6)
+
+        # 3) 缺失 AR1_REPLAY 时带 masks 的随机前向必须显式报错，禁止静默退化为 IID
+        _, bad_batch = next(alg._recurrent_mini_batches())
+        assert bad_batch.observations is not None
+        with self.assertRaisesRegex(ValueError, "AR1_REPLAY"):
+            alg.actor(bad_batch.observations, masks=bad_batch.masks,
+                      hidden_state=bad_batch.hidden_states[0], stochastic_output=True)
+
+        # 4) 零更新时所有有效帧 ratio == 1、KL == 0
+        with torch.no_grad():
+            for idx, (envs, batch) in enumerate(alg._recurrent_mini_batches()):
+                if idx >= mini_batches:
+                    break
+                assert batch.observations is not None and batch.actions is not None
+                assert batch.old_actions_log_prob is not None and batch.old_distribution_params is not None
+                rho_mb = alg.ar1_rho[:, envs]
+                batch.observations.set_non_tensor(
+                    AR1_REPLAY, (batch.actions, rho_mb, alg.ar1_start_u[envs], alg.storage.dones[:, envs, 0].bool()))
+                alg.actor(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[0],
+                          stochastic_output=True)
+                logp = alg.actor.get_output_log_prob(batch.actions)
+                ratio = torch.exp(logp - batch.old_actions_log_prob.squeeze(-1))
+                kl = alg.actor.get_kl_divergence(batch.old_distribution_params, alg.actor.output_distribution_params)
+                torch.testing.assert_close(ratio, torch.ones_like(ratio), atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(kl, torch.zeros_like(kl), atol=1e-6, rtol=1e-6)
+                dist = actor.distribution
+                assert isinstance(dist, GSDEDistribution) and dist.base_std is not None
+                expected_base_h = (0.5 * math.log(2.0 * math.pi * math.e) + dist.base_std.log()).sum(-1)
+                torch.testing.assert_close(dist.base_entropy, expected_base_h, atol=1e-6, rtol=1e-6)
+
+        # 5) 修改策略参数 θ' != θ_old 后，与逐帧手算精确条件联合对数密度逐位对齐（随后恢复权重做正常更新）
+        saved_actor_sd = {k: v.clone() for k, v in actor.state_dict().items()}
+        with torch.no_grad():
+            for p in actor.parameters():
+                p.add_(torch.randn_like(p) * 0.03)
+        envs, batch = next(alg._recurrent_mini_batches())
+        assert batch.observations is not None and batch.actions is not None
+        rho_mb = alg.ar1_rho[:, envs]
+        dones_mb = alg.storage.dones[:, envs, 0].bool()
+        start_u_mb = alg.ar1_start_u[envs]
+        batch.observations.set_non_tensor(AR1_REPLAY, (batch.actions, rho_mb, start_u_mb, dones_mb))
+        alg.actor(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[0], stochastic_output=True)
+        replayed_logp = alg.actor.get_output_log_prob(batch.actions)
+        dist = actor.distribution
+        assert isinstance(dist, GSDEDistribution) and dist.base_mean is not None and dist.base_std is not None
+        mu_new = dist.base_mean.detach()
+        sig_new = dist.base_std.detach()
+        manual_logp = torch.zeros_like(replayed_logp)
+        for t in range(steps):
+            if t == 0:
+                v_prev = start_u_mb
+                r_t = rho_mb[t]
+            else:
+                v_prev = (batch.actions[t - 1] - mu_new[t - 1]) / sig_new[t - 1]
+                r_t = torch.where(dones_mb[t - 1].unsqueeze(-1), torch.zeros_like(rho_mb[t]), rho_mb[t])
+            m_t = mu_new[t] + sig_new[t] * (r_t * v_prev)
+            s_t = sig_new[t] * torch.sqrt((1.0 - r_t.square()).clamp_min(1e-6))
+            manual_logp[t] = Normal(m_t, s_t).log_prob(batch.actions[t]).sum(-1)
+        torch.testing.assert_close(replayed_logp.detach(), manual_logp, atol=1e-5, rtol=1e-5)
+        actor.load_state_dict(saved_actor_sd, strict=True)
+
+        # 6) 完整执行第 2 轮 SmoothPPO.update()，核验全部跨卡归约口径诊断项并确认确定性 JIT 等价
+        losses = alg.update()
+        for key in ("ar1_rho", "ar1_rho_air", "ar1_rho_contact", "ar1_fine_frac",
+                    "base_std_geo", "base_std", "cond_entropy", "kl_search", "kl_fine"):
+            self.assertIn(key, losses)
+            self.assertTrue(np.isfinite(losses[key]))
+        self.assertGreater(losses["ar1_rho_air"], losses["ar1_rho_contact"])
+        self.assertGreater(losses["base_std_geo"], 0.02)
+        jit_actor = torch.jit.script(actor.as_jit()).eval()
+        with torch.inference_mode():
+            actor.reset()
+            out_pt = actor(probe[:1], stochastic_output=False)
+            out_jit = jit_actor(probe["actor"][:1])
+            torch.testing.assert_close(out_jit, out_pt, atol=1e-5, rtol=1e-5)
+
+        # 7) 已有目录存在 block 配置时，CLI 传冲突的 --gsde-temporal-mode ar1 必须拒绝静默忽略
+        from search_prior.train_search import main as search_main
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "run_conflict"
+            with patch("sys.argv", ["train_search.py", "--gpus", "2", "--envs-per-shape", "32",
+                                    "--mini-batches", "16", "--prepare-only", "--output", str(out_dir)]):
+                search_main()
+            with (patch("sys.argv", ["train_search.py", "--prepare-only", "--output", str(out_dir),
+                                     "--gsde-temporal-mode", "ar1"]),
+                  self.assertRaisesRegex(ValueError, "temporal_mode")):
+                search_main()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ from .spatial_memory import (
 
 SKIP_RNN_MODEL = "insertion.model:SkipRNNModel"
 GSDE_DISTRIBUTION = "insertion.model:GSDEDistribution"
+AR1_REPLAY = "ar1_rollout"
 # 50 Hz 控制频率下约 10 s
 CHRONO_MAX_STEPS = 500.
 # 物理分组有理径向编码：(kind, start, end, scale, bound)，外部仍接收原始 13 维 obs
@@ -120,25 +121,243 @@ class ActionBound(nn.Module):
                           _radial_squash(torch.narrow(x, -1, 3, 3), self.rot_bound)), dim=-1)
 
 
-class GSDEDistribution(GaussianDistribution):
-    """广义状态相关探索 gSDE：噪声 = 单位化末层特征 × 每环境定期重抽的探索矩阵
+class AR1ContactGate:
+    """仅依赖 actor 13 维可观测力旋量的因果滞回门控：自由空间搜索高相关、接触精调切白噪声
 
-    每步重采样时直接从 N(μ, σ̂²) 采样，σ̂_j² = Σ_i z_i² σ_ij²，并保留对特征的方差梯度。
-    多步复用探索矩阵供已有 PPO 运行使用；此时对角高斯只描述边际探索尺度。
+    不读取特权孔位、真间隙或形状 ID；前 init_steps 帧（默认 2 帧，覆盖仿真 reset 首帧无真实预载的窗口）
+    严格输出 ρ=0，接触首帧立即切 ρ=0，卸载需连续 exit_confirm_steps 帧低残差确认后再平滑退回搜索态
     """
 
-    def __init__(self, output_dim: int, init_std: float = 0.4,
-                 std_range: tuple[float, float] = (0.02, 1.0), resample_steps: int = 25) -> None:
+    def __init__(
+        self,
+        max_rho: float,
+        *,
+        gate_mode: str = "contact",
+        enter_force: float = 0.14,
+        exit_force: float = 0.09,
+        enter_moment: float = 0.13,
+        exit_moment: float = 0.08,
+        preload_force: float = 0.35,
+        preload_moment: float = 0.30,
+        tare_alpha: float = 0.02,
+        tare_max_step_force: float = 0.05,
+        tare_max_step_moment: float = 0.04,
+        enter_rate: float = 1.0,
+        exit_rate: float = 0.125,
+        exit_confirm_steps: int = 3,
+        init_steps: int = 2,
+    ) -> None:
+        if not (math.isfinite(max_rho) and 0.0 <= max_rho <= 0.98):
+            raise ValueError("max_rho must be finite and in [0, 0.98]")
+        if gate_mode not in ("contact", "fixed"):
+            raise ValueError(f"unsupported AR1 gate_mode: {gate_mode}")
+        if not (0.0 < exit_force <= enter_force and 0.0 < exit_moment <= enter_moment
+                and preload_force > 0.0 and preload_moment > 0.0):
+            raise ValueError("gate force/moment thresholds must satisfy 0 < exit <= enter and preload > 0")
+        if not (0.0 <= tare_alpha <= 1.0 and 0.0 < enter_rate <= 1.0 and 0.0 < exit_rate <= 1.0
+                and tare_max_step_force > 0.0 and tare_max_step_moment > 0.0):
+            raise ValueError("gate rates and EMA delta limits must be in valid bounds")
+        if exit_confirm_steps < 1 or init_steps < 1:
+            raise ValueError("exit_confirm_steps and init_steps must be >= 1")
+        self.max_rho = float(max_rho)
+        self.gate_mode = gate_mode
+        self.enter_force = float(enter_force)
+        self.exit_force = float(exit_force)
+        self.enter_moment = float(enter_moment)
+        self.exit_moment = float(exit_moment)
+        self.preload_force = float(preload_force)
+        self.preload_moment = float(preload_moment)
+        self.tare_alpha = float(tare_alpha)
+        self.tare_max_step_force = float(tare_max_step_force)
+        self.tare_max_step_moment = float(tare_max_step_moment)
+        self.enter_rate = float(enter_rate)
+        self.exit_rate = float(exit_rate)
+        self.exit_confirm_steps = int(exit_confirm_steps)
+        self.init_steps = int(init_steps)
+        self.step_count: torch.Tensor | None = None
+        self.tare_force: torch.Tensor | None = None
+        self.tare_moment: torch.Tensor | None = None
+        self.prev_force: torch.Tensor | None = None
+        self.prev_moment: torch.Tensor | None = None
+        self.tare_valid: torch.Tensor | None = None
+        self.in_contact: torch.Tensor | None = None
+        self.quiet_steps: torch.Tensor | None = None
+        self.fine_confidence: torch.Tensor | None = None
+
+    def _ensure_state(self, n: int, device: torch.device, dtype: torch.dtype) -> None:
+        if self.step_count is not None and self.step_count.shape[0] == n and self.step_count.device == device:
+            return
+        self.step_count = torch.zeros(n, dtype=torch.long, device=device)
+        self.tare_force = torch.zeros(n, 3, dtype=dtype, device=device)
+        self.tare_moment = torch.zeros(n, 3, dtype=dtype, device=device)
+        self.prev_force = torch.zeros(n, 3, dtype=dtype, device=device)
+        self.prev_moment = torch.zeros(n, 3, dtype=dtype, device=device)
+        self.tare_valid = torch.zeros(n, dtype=torch.bool, device=device)
+        self.in_contact = torch.zeros(n, dtype=torch.bool, device=device)
+        self.quiet_steps = torch.zeros(n, dtype=torch.long, device=device)
+        self.fine_confidence = torch.zeros(n, dtype=dtype, device=device)
+
+    def reset(self, dones: torch.Tensor | None = None) -> None:
+        if dones is None or self.step_count is None:
+            self.step_count = self.tare_force = self.tare_moment = None
+            self.prev_force = self.prev_moment = None
+            self.tare_valid = self.in_contact = self.quiet_steps = self.fine_confidence = None
+            return
+        assert (self.tare_force is not None and self.tare_moment is not None
+                and self.prev_force is not None and self.prev_moment is not None
+                and self.tare_valid is not None and self.in_contact is not None
+                and self.quiet_steps is not None and self.fine_confidence is not None)
+        d = dones.bool().reshape(-1)
+        self.step_count = torch.where(d, 0, self.step_count)
+        self.tare_valid = torch.where(d, False, self.tare_valid)
+        self.in_contact = torch.where(d, False, self.in_contact)
+        self.quiet_steps = torch.where(d, 0, self.quiet_steps)
+        self.fine_confidence = torch.where(d, 0.0, self.fine_confidence)
+        self.tare_force = torch.where(d[:, None], 0.0, self.tare_force)
+        self.tare_moment = torch.where(d[:, None], 0.0, self.tare_moment)
+        self.prev_force = torch.where(d[:, None], 0.0, self.prev_force)
+        self.prev_moment = torch.where(d[:, None], 0.0, self.prev_moment)
+
+    @torch.no_grad()
+    def step(self, actor_obs: torch.Tensor) -> torch.Tensor:
+        n = actor_obs.shape[0]
+        self._ensure_state(n, actor_obs.device, actor_obs.dtype)
+        assert (self.step_count is not None and self.tare_force is not None and self.tare_moment is not None
+                and self.prev_force is not None and self.prev_moment is not None
+                and self.tare_valid is not None and self.in_contact is not None
+                and self.quiet_steps is not None and self.fine_confidence is not None)
+        first = self.step_count == 0
+        if self.gate_mode == "fixed" or self.max_rho == 0.0:
+            rho = torch.where(first, 0.0, self.max_rho).to(actor_obs.dtype)
+            self.step_count = self.step_count + 1
+            return rho.unsqueeze(-1)
+        force = actor_obs[:, 7:10]
+        moment = actor_obs[:, 10:13]
+        f_norm = torch.linalg.vector_norm(force, dim=-1)
+        m_norm = torch.linalg.vector_norm(moment, dim=-1)
+        preloaded = (f_norm > self.preload_force) | (m_norm > self.preload_moment)
+        zero3 = torch.zeros_like(force)
+        # 首帧暂存零偏基准；若首帧自身已带力/力矩预载（真机开局），直接进接触态并冻结 tare
+        self.tare_force = torch.where(first[:, None], torch.where(preloaded[:, None], zero3, force), self.tare_force)
+        self.tare_moment = torch.where(first[:, None], torch.where(preloaded[:, None], zero3, moment), self.tare_moment)
+        self.tare_valid = torch.where(first, ~preloaded, self.tare_valid)
+        self.in_contact = torch.where(first, preloaded, self.in_contact)
+        self.quiet_steps = torch.where(first, 0, self.quiet_steps)
+        self.fine_confidence = torch.where(first, preloaded.to(actor_obs.dtype), self.fine_confidence)
+        self.prev_force = torch.where(first[:, None], force, self.prev_force)
+        self.prev_moment = torch.where(first[:, None], moment, self.prev_moment)
+
+        df = torch.linalg.vector_norm(force - self.tare_force, dim=-1)
+        dm = torch.linalg.vector_norm(moment - self.tare_moment, dim=-1)
+        step_df = torch.linalg.vector_norm(force - self.prev_force, dim=-1)
+        step_dm = torch.linalg.vector_norm(moment - self.prev_moment, dim=-1)
+        entered = (df > self.enter_force) | (dm > self.enter_moment) | preloaded
+        low_residual = (df < self.exit_force) & (dm < self.exit_moment) & (~preloaded)
+        self.quiet_steps = torch.where(
+            first, self.quiet_steps, torch.where(low_residual, self.quiet_steps + 1, 0))
+        confirmed_exit = self.quiet_steps >= self.exit_confirm_steps
+        next_contact = torch.where(self.in_contact, ~confirmed_exit, entered)
+        self.in_contact = torch.where(first, self.in_contact, next_contact)
+
+        # 初始化窗口内（如仿真 hard_start 第 1 帧传感器刷出真实预载）：直接置精调态且若存在强预载则作废首帧零偏
+        in_init = self.step_count < self.init_steps
+        init_contact = (~first) & in_init & self.in_contact
+        self.tare_valid = torch.where(init_contact & preloaded, False, self.tare_valid)
+        self.fine_confidence = torch.where(init_contact, torch.ones_like(self.fine_confidence), self.fine_confidence)
+
+        # 预载回合在连续确认卸载后补采自由空间零偏；稳态低残差且低步间变化率时才允许极慢 EMA 跟踪重力残差
+        acquire_tare = (~first) & (~self.tare_valid) & (~self.in_contact) & confirmed_exit
+        self.tare_force = torch.where(acquire_tare[:, None], force, self.tare_force)
+        self.tare_moment = torch.where(acquire_tare[:, None], moment, self.tare_moment)
+        self.tare_valid = self.tare_valid | acquire_tare
+        steady_free = ((~in_init) & self.tare_valid & (~self.in_contact) & confirmed_exit
+                       & (step_df < self.tare_max_step_force) & (step_dm < self.tare_max_step_moment))
+        self.tare_force = torch.where(
+            steady_free[:, None], self.tare_force + self.tare_alpha * (force - self.tare_force), self.tare_force)
+        self.tare_moment = torch.where(
+            steady_free[:, None], self.tare_moment + self.tare_alpha * (moment - self.tare_moment), self.tare_moment)
+
+        next_p = torch.where(
+            self.in_contact,
+            (self.fine_confidence + self.enter_rate).clamp_max(1.0),
+            (self.fine_confidence - self.exit_rate).clamp_min(0.0),
+        )
+        self.fine_confidence = torch.where(in_init, self.fine_confidence, next_p)
+        rho = torch.where(in_init, 0.0, self.max_rho * (1.0 - self.fine_confidence))
+        self.prev_force = force.clone()
+        self.prev_moment = moment.clone()
+        self.step_count = self.step_count + 1
+        return rho.unsqueeze(-1)
+
+
+class GSDEDistribution(GaussianDistribution):
+    """广义状态相关探索 gSDE，支持两种时间相关模式
+
+    - temporal_mode="block"（默认，兼容历史检查点）：每 resample_steps 步重抽探索矩阵，1 步时为逐帧独立高斯
+    - temporal_mode="ar1"：保留状态相关基础尺度 σ(z)，以 6D 一阶自回归 u_t = ρ_t u_{t-1} + √(1-ρ_t²) ξ_t
+      按因果接触门控动态调节时间相关，并在 PPO 更新时对截断 rollout 边界内的精确条件高斯计算 log_prob 与 KL
+    """
+
+    def __init__(
+        self,
+        output_dim: int,
+        init_std: float = 0.4,
+        std_range: tuple[float, float] = (0.02, 1.0),
+        resample_steps: int = 25,
+        temporal_mode: str = "block",
+        max_rho: float | None = None,
+        gate_mode: str = "contact",
+        gate_enter_force: float = 0.14,
+        gate_exit_force: float = 0.09,
+        gate_enter_moment: float = 0.13,
+        gate_exit_moment: float = 0.08,
+        gate_preload_force: float = 0.35,
+        gate_preload_moment: float = 0.30,
+        gate_tare_alpha: float = 0.02,
+        gate_enter_rate: float = 1.0,
+        gate_exit_rate: float = 0.125,
+        gate_exit_confirm_steps: int = 3,
+        gate_init_steps: int = 2,
+    ) -> None:
         Distribution.__init__(self, output_dim)
         if resample_steps < 1:
             raise ValueError("resample_steps must be positive")
+        if temporal_mode not in ("block", "ar1"):
+            raise ValueError(f"unsupported temporal_mode: {temporal_mode}")
         self.init_std = init_std
         self.std_range = (max(float(std_range[0]), 1e-6), float(std_range[1]))
         self.resample_steps = resample_steps
+        self.temporal_mode = temporal_mode
+        if temporal_mode == "ar1":
+            resolved_rho = (float(max_rho) if max_rho is not None
+                            else ((resample_steps - 1.0) / (resample_steps + 1.0) if resample_steps > 1 else 0.0))
+            self.max_rho = resolved_rho
+            self.gate: AR1ContactGate | None = AR1ContactGate(
+                resolved_rho,
+                gate_mode=gate_mode,
+                enter_force=gate_enter_force,
+                exit_force=gate_exit_force,
+                enter_moment=gate_enter_moment,
+                exit_moment=gate_exit_moment,
+                preload_force=gate_preload_force,
+                preload_moment=gate_preload_moment,
+                tare_alpha=gate_tare_alpha,
+                enter_rate=gate_enter_rate,
+                exit_rate=gate_exit_rate,
+                exit_confirm_steps=gate_exit_confirm_steps,
+                init_steps=gate_init_steps,
+            )
+        else:
+            self.max_rho = 0.0
+            self.gate = None
         self.register_parameter("log_std", None)
         self.features: torch.Tensor | None = None
         self.raw_std: torch.Tensor | None = None
+        self.base_mean: torch.Tensor | None = None
+        self.base_std: torch.Tensor | None = None
         self.epsilon: torch.Tensor | None = None
+        self.prev_u: torch.Tensor | None = None
+        self.last_rho: torch.Tensor | None = None
         self.steps = 0
         self._distribution: Normal | None = None
         Normal.set_default_validate_args(False)
@@ -148,23 +367,81 @@ class GSDEDistribution(GaussianDistribution):
         last = cast(nn.Linear, cast(nn.Sequential, mlp)[-1])
         self.log_std = nn.Parameter(torch.full((last.in_features, self.output_dim), math.log(self.init_std)))
 
-    def update_features(self, mean: torch.Tensor, features: torch.Tensor) -> None:
+    def _base_scale(self, features: torch.Tensor, *, detach_features: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert self.log_std is not None
-        independent = self.resample_steps == 1
-        z = features if independent else features.detach()
+        low, high = self.std_range
+        # 先对 log_std 做宽界限幅防 exp 溢出 inf，再按单位化特征加权并截断到 std_range
+        safe_log_std = self.log_std.clamp(math.log(low) - 2.0, math.log(high) + 2.0)
+        z = features.detach() if detach_features else features
         z = z / torch.linalg.vector_norm(z, dim=-1, keepdim=True).clamp_min(1e-6)
-        variance = z.square() @ (2 * self.log_std).exp()
+        variance = z.square() @ (2.0 * safe_log_std).exp()
+        if not detach_features:
+            std = variance.clamp(low**2, high**2).sqrt()
+            return z, std, std
+        raw_std = variance.sqrt()
+        return z, raw_std, raw_std.clamp(low, high)
+
+    def update_features(
+        self,
+        mean: torch.Tensor,
+        features: torch.Tensor,
+        *,
+        actor_obs: torch.Tensor | None = None,
+        ar1_replay: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        if self.temporal_mode == "ar1":
+            _, _, base_std = self._base_scale(features, detach_features=False)
+            self.base_mean = mean
+            self.base_std = base_std
+            if ar1_replay is not None:
+                raw_actions, rho_seq, start_u, dones_seq = ar1_replay
+                # 截断条件似然（truncated conditional likelihood）：rollout 内部以当前参数 θ 重建 v_{θ,t-1}，
+                # 相邻两帧均值与尺度均参与求导；t=0 跨 rollout 截断边界以固定 start_u 作边界条件（与 RNN 隐状态截断一致）
+                v_all = (raw_actions - mean) / base_std
+                v_prev = torch.cat((start_u.unsqueeze(0), v_all[:-1]), dim=0)
+                ep_start = torch.cat((torch.zeros_like(dones_seq[:1]), dones_seq[:-1]), dim=0).unsqueeze(-1)
+                rho = torch.where(ep_start, torch.zeros_like(rho_seq), rho_seq)
+                cond_mean = mean + base_std * (rho * v_prev)
+                cond_std = base_std * torch.sqrt((1.0 - rho.square()).clamp_min(1e-6))
+                self._distribution = Normal(cond_mean, cond_std)
+                return
+            assert self.gate is not None
+            if actor_obs is None:
+                rho = mean.new_zeros(mean.shape[:-1] + (1,))
+            else:
+                rho = self.gate.step(actor_obs)
+            self.last_rho = rho
+            if self.prev_u is None or self.prev_u.shape != mean.shape or self.prev_u.device != mean.device:
+                self.prev_u = torch.zeros_like(mean)
+            cond_mean = mean + base_std * (rho * self.prev_u)
+            cond_std = base_std * torch.sqrt((1.0 - rho.square()).clamp_min(1e-6))
+            self._distribution = Normal(cond_mean, cond_std)
+            return
+        independent = self.resample_steps == 1
+        z, raw_std, std = self._base_scale(features, detach_features=not independent)
+        self.base_mean = mean
+        self.base_std = std
         if independent:
-            low, high = self.std_range
-            self._distribution = Normal(mean, variance.clamp(low**2, high**2).sqrt())
+            self._distribution = Normal(mean, std)
             return
         self.features = z
-        raw_std = variance.sqrt()
         self.raw_std = raw_std
-        self._distribution = Normal(mean, raw_std.clamp(*self.std_range))
+        self._distribution = Normal(mean, std)
+
+    @property
+    def base_entropy(self) -> torch.Tensor:
+        """基于基础探索尺度 σ(z) 的熵口径，供 target_std 对偶约束使用，避免搜索端 √(1-ρ²) 虚抬基础尺度"""
+        if self.base_std is not None:
+            return (0.5 * math.log(2.0 * math.pi * math.e) + self.base_std.log()).sum(dim=-1)
+        return self.entropy
 
     def sample(self) -> torch.Tensor:
         assert self._distribution is not None
+        if self.temporal_mode == "ar1":
+            assert self.base_mean is not None and self.base_std is not None
+            action = self._distribution.sample()
+            self.prev_u = ((action - self.base_mean) / self.base_std).detach()
+            return action
         if self.resample_steps == 1:
             return self._distribution.sample()
         assert self.features is not None and self.raw_std is not None and self.log_std is not None
@@ -177,6 +454,15 @@ class GSDEDistribution(GaussianDistribution):
         return mean + noise * (self._distribution.stddev / self.raw_std.clamp_min(1e-12))
 
     def resample(self, dones: torch.Tensor | None = None) -> None:
+        if self.temporal_mode == "ar1":
+            if self.gate is not None:
+                self.gate.reset(dones)
+            if self.prev_u is None or dones is None:
+                self.prev_u = None
+                self.last_rho = None
+                return
+            self.prev_u = torch.where(dones.bool().reshape(-1, 1), 0.0, self.prev_u)
+            return
         if self.epsilon is None or dones is None:
             self.epsilon = None
             return
@@ -281,8 +567,15 @@ class SkipRNNModel(RNNModel):
             mean = self.action_bound(mean)
         if not stochastic_output:
             return mean
-        self.distribution.update_features(mean, features)
-        # 训练批次（带 masks）只需分布参数，探索矩阵按环境保存只用于逐步 rollout
+        ar1_replay = obs.get_non_tensor(AR1_REPLAY, None) if masks is not None else None
+        if masks is not None and self.distribution.temporal_mode == "ar1" and ar1_replay is None:
+            raise ValueError("AR(1) gSDE training forward with masks requires AR1_REPLAY")
+        self.distribution.update_features(
+            mean, features,
+            actor_obs=None if masks is not None else obs["actor"],
+            ar1_replay=ar1_replay,
+        )
+        # 训练批次（带 masks）只需分布参数，探索状态按环境保存只用于逐步 rollout
         return mean if masks is not None else self.distribution.sample()
 
     def reset(self, dones: torch.Tensor | None = None, hidden_state=None) -> None:

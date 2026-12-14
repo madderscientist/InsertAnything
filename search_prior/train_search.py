@@ -5,9 +5,11 @@
 """
 
 import argparse
+import json
 import logging
 import math
 import os
+import sys
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -127,9 +129,16 @@ def search_runner(args: argparse.Namespace) -> dict:
         runner["actor"].update(obs_normalization=False, obs_encoding=encoding,
                                action_bound=list(DEFAULT_ACTION_BOUND))
     distribution = runner["actor"]["distribution_cfg"]
-    runner["actor"]["distribution_cfg"] = {
+    dist_cfg: dict = {
         "class_name": GSDE_DISTRIBUTION, "init_std": distribution["init_std"],
         "std_range": distribution["std_range"], "resample_steps": args.gsde_resample_steps}
+    temporal_mode = getattr(args, "gsde_temporal_mode", "block")
+    if temporal_mode != "block":
+        dist_cfg["temporal_mode"] = temporal_mode
+        dist_cfg["gate_mode"] = getattr(args, "gsde_gate_mode", "contact")
+        if getattr(args, "gsde_max_rho", None) is not None:
+            dist_cfg["max_rho"] = args.gsde_max_rho
+    runner["actor"]["distribution_cfg"] = dist_cfg
     runner["algorithm"].update(num_mini_batches=args.mini_batches,
                                phase_coef=args.phase_coef, phase_learning_rate=args.phase_lr,
                                stiffness_coef=getattr(args, "stiffness_coef", 0.),
@@ -175,6 +184,12 @@ def main() -> None:
                         help="learning-rate scale for distribution.log_std relative to actor body (default: 0.8)")
     parser.add_argument("--gsde-resample-steps", type=int, default=25,
                         help="gSDE exploration matrix resample period in policy steps")
+    parser.add_argument("--gsde-temporal-mode", choices=("block", "ar1"), default="block",
+                        help="gSDE temporal correlation mode: legacy periodic block resample or causal contact-gated AR(1)")
+    parser.add_argument("--gsde-max-rho", type=float,
+                        help="override max AR(1) correlation rho in [0, 0.98] when --gsde-temporal-mode=ar1")
+    parser.add_argument("--gsde-gate-mode", choices=("contact", "fixed"), default="contact",
+                        help="AR(1) correlation gate: causal force/moment contact hysteresis or constant max_rho")
     parser.add_argument("--legacy-encoding", action="store_true",
                         help="use legacy EmpiricalNormalization without radial input/action bounds")
     parser.add_argument("--phase-coef", type=float, default=0.1,
@@ -202,8 +217,17 @@ def main() -> None:
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if not (args.output / "config.json").exists():
+    config_path = args.output / "config.json"
+    if not config_path.exists():
         prepare(args)
+    else:
+        existing_dist = json.loads(config_path.read_text()).get("runner", {}).get("actor", {}).get("distribution_cfg", {})
+        existing_mode = existing_dist.get("temporal_mode", "block")
+        if any(flag in sys.argv[1:] for flag in ("--gsde-temporal-mode", "--gsde-max-rho", "--gsde-gate-mode")):
+            if args.gsde_temporal_mode != existing_mode:
+                raise ValueError(
+                    f"Existing {config_path} uses temporal_mode={existing_mode!r}, conflicting with "
+                    f"--gsde-temporal-mode={args.gsde_temporal_mode!r}; use a new --output directory to switch modes")
     if not args.prepare_only:
         supervise(args.output, "cuda:0")
 
