@@ -132,7 +132,7 @@ def search_runner(args: argparse.Namespace) -> dict:
     dist_cfg: dict = {
         "class_name": GSDE_DISTRIBUTION, "init_std": distribution["init_std"],
         "std_range": distribution["std_range"], "resample_steps": args.gsde_resample_steps}
-    temporal_mode = getattr(args, "gsde_temporal_mode", "block")
+    temporal_mode = getattr(args, "gsde_temporal_mode", "ar1")
     if temporal_mode != "block":
         dist_cfg["temporal_mode"] = temporal_mode
         dist_cfg["gate_mode"] = getattr(args, "gsde_gate_mode", "contact")
@@ -184,8 +184,8 @@ def main() -> None:
                         help="learning-rate scale for distribution.log_std relative to actor body (default: 0.8)")
     parser.add_argument("--gsde-resample-steps", type=int, default=25,
                         help="gSDE exploration matrix resample period in policy steps")
-    parser.add_argument("--gsde-temporal-mode", choices=("block", "ar1"), default="block",
-                        help="gSDE temporal correlation mode: legacy periodic block resample or causal contact-gated AR(1)")
+    parser.add_argument("--gsde-temporal-mode", choices=("block", "ar1"), default="ar1",
+                        help="gSDE temporal correlation mode: causal contact-gated AR(1) (default) or legacy periodic block")
     parser.add_argument("--gsde-max-rho", type=float,
                         help="override max AR(1) correlation rho in [0, 0.98] when --gsde-temporal-mode=ar1")
     parser.add_argument("--gsde-gate-mode", choices=("contact", "fixed"), default="contact",
@@ -222,12 +222,18 @@ def main() -> None:
         prepare(args)
     else:
         existing_dist = json.loads(config_path.read_text()).get("runner", {}).get("actor", {}).get("distribution_cfg", {})
-        existing_mode = existing_dist.get("temporal_mode", "block")
-        if any(flag in sys.argv[1:] for flag in ("--gsde-temporal-mode", "--gsde-max-rho", "--gsde-gate-mode")):
-            if args.gsde_temporal_mode != existing_mode:
-                raise ValueError(
-                    f"Existing {config_path} uses temporal_mode={existing_mode!r}, conflicting with "
-                    f"--gsde-temporal-mode={args.gsde_temporal_mode!r}; use a new --output directory to switch modes")
+        argv = sys.argv[1:]
+        for flag, key, value, default in (
+            ("--gsde-temporal-mode", "temporal_mode", args.gsde_temporal_mode, "block"),
+            ("--gsde-gate-mode", "gate_mode", args.gsde_gate_mode, "contact"),
+            ("--gsde-max-rho", "max_rho", args.gsde_max_rho, None),
+        ):
+            if any(a == flag or a.startswith(flag + "=") for a in argv):
+                existing = existing_dist.get(key, default)
+                if value != existing:
+                    raise ValueError(
+                        f"Existing {config_path} uses {key}={existing!r}, conflicting with "
+                        f"{flag}={value!r}; use a new --output directory to switch gSDE settings")
     if not args.prepare_only:
         supervise(args.output, "cuda:0")
 

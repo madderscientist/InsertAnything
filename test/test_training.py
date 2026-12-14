@@ -1101,17 +1101,30 @@ class RuntimeAndDistributedTests(unittest.TestCase):
             out_jit = jit_actor(probe["actor"][:1])
             torch.testing.assert_close(out_jit, out_pt, atol=1e-5, rtol=1e-5)
 
-        # 7) 已有目录存在 block 配置时，CLI 传冲突的 --gsde-temporal-mode ar1 必须拒绝静默忽略
+        # 7) 默认配置为 ar1，已有目录续训时显式传冲突的 gSDE 参数（含 --flag=val 与 gate_mode）必须拒绝
         from search_prior.train_search import main as search_main
         with tempfile.TemporaryDirectory() as directory:
             out_dir = Path(directory) / "run_conflict"
             with patch("sys.argv", ["train_search.py", "--gpus", "2", "--envs-per-shape", "32",
                                     "--mini-batches", "16", "--prepare-only", "--output", str(out_dir)]):
                 search_main()
+            saved_dist = json.loads((out_dir / "config.json").read_text())["runner"]["actor"]["distribution_cfg"]
+            self.assertEqual(saved_dist["temporal_mode"], "ar1")
+            self.assertEqual(saved_dist["gate_mode"], "contact")
             with (patch("sys.argv", ["train_search.py", "--prepare-only", "--output", str(out_dir),
-                                     "--gsde-temporal-mode", "ar1"]),
+                                     "--gsde-temporal-mode=block"]),
                   self.assertRaisesRegex(ValueError, "temporal_mode")):
                 search_main()
+            with (patch("sys.argv", ["train_search.py", "--prepare-only", "--output", str(out_dir),
+                                     "--gsde-gate-mode", "fixed"]),
+                  self.assertRaisesRegex(ValueError, "gate_mode")):
+                search_main()
+        # 校验 gate_* kwargs 透传及 block 模式下拒绝未知参数
+        custom_dist = GSDEDistribution(6, temporal_mode="ar1", gate_enter_force=0.20, gate_exit_force=0.10)
+        assert custom_dist.gate is not None
+        self.assertAlmostEqual(custom_dist.gate.enter_force, 0.20)
+        with self.assertRaises(TypeError):
+            GSDEDistribution(6, temporal_mode="block", gate_enter_force=0.20)
 
 
 if __name__ == "__main__":

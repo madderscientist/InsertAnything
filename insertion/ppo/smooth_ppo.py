@@ -10,7 +10,7 @@ from rsl_rl.algorithms import PPO
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import split_and_pad_trajectories, unpad_trajectories
 
-from ..model import AR1_REPLAY
+from ..model import AR1_REPLAY, HALF_LOG_2PI_E
 from ..spatial_memory import HEIGHT_TARGET, REPLAY
 
 WRENCH_SLICE = slice(7, 13)
@@ -121,6 +121,7 @@ class SmoothPPO(PPO):
         self.adaptive_scales = tuple(adaptive_scales)
         self.num_adaptive_groups = len(self.adaptive_scales)
         self.fixed_rates = [g["lr"] for g in self.optimizer.param_groups[self.num_adaptive_groups:]]
+        self._ar1_mode = getattr(dist, "temporal_mode", "block") == "ar1"
         if dist is not None and hasattr(dist, "temporal_mode"):
             gate = getattr(dist, "gate", None)
             logging.info(
@@ -137,8 +138,7 @@ class SmoothPPO(PPO):
             raise ValueError("target_std must be None or finite and positive")
         dist = self._raw_actor.distribution
         assert dist is not None
-        dim = dist.output_dim
-        self.target_entropy = dim * (0.5 * math.log(2.0 * math.pi * math.e) + math.log(target_std))
+        self.target_entropy = dist.output_dim * (HALF_LOG_2PI_E + math.log(target_std))
 
     def apply_adaptive_rate(self) -> None:
         for group, scale in zip(self.optimizer.param_groups[:self.num_adaptive_groups],
@@ -215,20 +215,18 @@ class SmoothPPO(PPO):
             with torch.inference_mode(False):
                 self.spatial_start = (spatial.flat_grid.clone(), spatial.coarse.clone())
         dist = getattr(self._raw_actor, "distribution", None)
-        is_ar1 = getattr(dist, "temporal_mode", "block") == "ar1"
-        if is_ar1 and self.storage.step == 0:
+        if self._ar1_mode and self.storage.step == 0:
             assert dist is not None
             n = obs["actor"].shape[0]
             with torch.inference_mode(False):
-                start_u = (dist.prev_u.clone()
-                           if dist.prev_u is not None and dist.prev_u.shape == (n, dist.output_dim)
-                           else torch.zeros((n, dist.output_dim), dtype=obs["actor"].dtype, device=self.device))
-                self.ar1_start_u = start_u
+                self.ar1_start_u = (dist.prev_u.clone()
+                                    if dist.prev_u is not None and dist.prev_u.shape == (n, dist.output_dim)
+                                    else torch.zeros((n, dist.output_dim), dtype=obs["actor"].dtype, device=self.device))
                 steps = self.storage.num_transitions_per_env
                 if self.ar1_rho is None or self.ar1_rho.shape[:2] != (steps, n) or self.ar1_rho.device != self.device:
                     self.ar1_rho = torch.zeros(steps, n, 1, dtype=obs["actor"].dtype, device=self.device)
         actions = super().act(obs)
-        if is_ar1:
+        if self._ar1_mode:
             assert dist is not None and self.ar1_rho is not None and dist.last_rho is not None
             self.ar1_rho[self.storage.step].copy_(dist.last_rho)
         return actions
@@ -384,33 +382,7 @@ class SmoothPPO(PPO):
                     kl_stop = stop or kl_bad
 
             if ar1_accum is not None and rho_mb is not None:
-                assert batch.masks is not None
-                with torch.inference_mode():
-                    if kl_step is None:
-                        kl_step = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)
-                    rho_2d = rho_mb.squeeze(-1)
-                    fine = rho_2d <= 0.1 * max(float(getattr(dist, "max_rho", 0.0)), 1e-6)
-                    search = ~fine
-                    free_air = unpad_trajectories(batch.observations["free_air"], batch.masks).squeeze(-1) > 0.5
-                    phys_cnt = ~free_air
-                    base_std = getattr(dist, "base_std", None)
-                    finite_kl = torch.isfinite(kl_step)
-                    ar1_accum[0] += torch.where(fine & finite_kl, kl_step, 0.0).sum(dtype=torch.float64)
-                    ar1_accum[1] += (fine & finite_kl).sum(dtype=torch.float64)
-                    ar1_accum[2] += torch.where(search & finite_kl, kl_step, 0.0).sum(dtype=torch.float64)
-                    ar1_accum[3] += (search & finite_kl).sum(dtype=torch.float64)
-                    ar1_accum[4] += rho_2d.sum(dtype=torch.float64)
-                    ar1_accum[5] += float(rho_2d.numel())
-                    ar1_accum[6] += fine.sum(dtype=torch.float64)
-                    ar1_accum[7] += (rho_2d * phys_cnt).sum(dtype=torch.float64)
-                    ar1_accum[8] += phys_cnt.sum(dtype=torch.float64)
-                    ar1_accum[9] += (rho_2d * free_air).sum(dtype=torch.float64)
-                    ar1_accum[10] += free_air.sum(dtype=torch.float64)
-                    if base_std is not None:
-                        ar1_accum[11] += base_std.clamp_min(1e-8).log().sum(dtype=torch.float64)
-                        ar1_accum[12] += base_std.sum(dtype=torch.float64)
-                        ar1_accum[14] += float(base_std.numel())
-                    ar1_accum[13] += cond_entropy.sum(dtype=torch.float64)
+                self._accumulate_ar1_metrics(ar1_accum, kl_step, rho_mb, batch, dist, distribution_params, cond_entropy)
 
             if kl_stop:
                 # 跨卡一致拦截异常高/非有限 KL 批次，跳过反传避免污染策略参数
@@ -498,28 +470,61 @@ class SmoothPPO(PPO):
         result = {key: value / max(1, updates if key in ("kl", "entropy_alpha") else batch_slots)
                   for key, value in totals.items()}
         if ar1_accum is not None:
-            if self.is_multi_gpu:
-                torch.distributed.all_reduce(ar1_accum, op=torch.distributed.ReduceOp.SUM)
-            a = ar1_accum.cpu().tolist()
-            result.update(
-                kl_fine=a[0] / max(1.0, a[1]),
-                kl_search=a[2] / max(1.0, a[3]),
-                ar1_rho=a[4] / max(1.0, a[5]),
-                ar1_fine_frac=a[6] / max(1.0, a[5]),
-                ar1_rho_contact=a[7] / max(1.0, a[8]),
-                ar1_rho_air=a[9] / max(1.0, a[10]),
-                base_std_geo=math.exp(a[11] / max(1.0, a[14])) if a[14] > 0 else 0.0,
-                base_std=a[12] / max(1.0, a[14]),
-                cond_entropy=a[13] / max(1.0, a[5]),
-            )
+            result.update(self._finalize_ar1_metrics(ar1_accum))
         return result
-        totals = self.finish_update(totals)
-        self.storage.clear()
-        batch_slots = self.num_learning_epochs * self.num_mini_batches
-        per_update_keys = ("kl", "entropy_alpha", "ar1_rho", "ar1_fine_frac", "base_std",
-                           "cond_entropy", "kl_search", "kl_fine")
-        return {key: value / max(1, updates if key in per_update_keys else batch_slots)
-                for key, value in totals.items()}
+
+    @torch.inference_mode()
+    def _accumulate_ar1_metrics(self, accum: torch.Tensor, kl_step: torch.Tensor | None,
+                                rho_mb: torch.Tensor, batch, dist, distribution_params,
+                                cond_entropy: torch.Tensor) -> None:
+        assert batch.masks is not None
+        if kl_step is None:
+            kl_step = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)
+        rho_2d = rho_mb.squeeze(-1)
+        fine = rho_2d <= 0.1 * max(float(getattr(dist, "max_rho", 0.0)), 1e-6)
+        free_air = unpad_trajectories(batch.observations["free_air"], batch.masks).squeeze(-1) > 0.5
+        phys_cnt = ~free_air
+        finite_kl = torch.isfinite(kl_step)
+        fine_kl, search_kl = fine & finite_kl, (~fine) & finite_kl
+        base_std = getattr(dist, "base_std", None)
+        zero = torch.zeros((), dtype=torch.float64, device=accum.device)
+        log_bstd_sum = base_std.clamp_min(1e-8).log().sum(dtype=torch.float64) if base_std is not None else zero
+        bstd_sum = base_std.sum(dtype=torch.float64) if base_std is not None else zero
+        dim_cnt = torch.tensor(float(base_std.numel()) if base_std is not None else 0.0,
+                               dtype=torch.float64, device=accum.device)
+        accum.add_(torch.stack((
+            torch.where(fine_kl, kl_step, 0.0).sum(dtype=torch.float64),
+            fine_kl.sum(dtype=torch.float64),
+            torch.where(search_kl, kl_step, 0.0).sum(dtype=torch.float64),
+            search_kl.sum(dtype=torch.float64),
+            rho_2d.sum(dtype=torch.float64),
+            torch.tensor(float(rho_2d.numel()), dtype=torch.float64, device=accum.device),
+            fine.sum(dtype=torch.float64),
+            (rho_2d * phys_cnt).sum(dtype=torch.float64),
+            phys_cnt.sum(dtype=torch.float64),
+            (rho_2d * free_air).sum(dtype=torch.float64),
+            free_air.sum(dtype=torch.float64),
+            log_bstd_sum,
+            bstd_sum,
+            cond_entropy.sum(dtype=torch.float64),
+            dim_cnt,
+        )))
+
+    def _finalize_ar1_metrics(self, accum: torch.Tensor) -> dict[str, float]:
+        if self.is_multi_gpu:
+            torch.distributed.all_reduce(accum, op=torch.distributed.ReduceOp.SUM)
+        a = accum.cpu().tolist()
+        return {
+            "kl_fine": a[0] / max(1.0, a[1]),
+            "kl_search": a[2] / max(1.0, a[3]),
+            "ar1_rho": a[4] / max(1.0, a[5]),
+            "ar1_fine_frac": a[6] / max(1.0, a[5]),
+            "ar1_rho_contact": a[7] / max(1.0, a[8]),
+            "ar1_rho_air": a[9] / max(1.0, a[10]),
+            "base_std_geo": math.exp(a[11] / max(1.0, a[14])) if a[14] > 0 else 0.0,
+            "base_std": a[12] / max(1.0, a[14]),
+            "cond_entropy": a[13] / max(1.0, a[5]),
+        }
 
     def adapt_learning_rate(self, kl_mean: torch.Tensor, updates: int) -> bool:
         """按本批跨卡平均 KL 调整学习率（由 rank 0 广播）；返回 True 则提前结束本轮更新"""
