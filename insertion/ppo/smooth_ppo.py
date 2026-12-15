@@ -330,12 +330,14 @@ class SmoothPPO(PPO):
         ar1_accum: torch.Tensor | None = None
         if self.ar1_start_u is not None:
             # 整轮跨卡无偏累加 [kl_f_sum, kl_f_cnt, kl_s_sum, kl_s_cnt, rho_sum, step_cnt, fine_cnt,
-            #   rho_cnt_sum, phys_cnt_cnt, rho_air_sum, phys_air_cnt, log_bstd_sum, bstd_sum, cent_sum, dim_cnt]
-            ar1_accum = torch.zeros(15, dtype=torch.float64, device=self.device)
+            #   rho_cnt_sum, phys_cnt_cnt, rho_air_sum, phys_air_cnt, log_bstd_sum, bstd_sum, cent_sum, dim_cnt,
+            #   kl_bnd_sum, kl_bnd_cnt]
+            ar1_accum = torch.zeros(17, dtype=torch.float64, device=self.device)
         if self.target_entropy is not None:
             totals["entropy_alpha"] = 0.
         dist = getattr(self._raw_actor, "distribution", None)
         updates = 0
+        kl_steps = 0
         for envs, batch in batches:
             assert (batch.observations is not None and batch.advantages is not None
                     and batch.actions is not None and batch.old_actions_log_prob is not None
@@ -364,7 +366,7 @@ class SmoothPPO(PPO):
 
             kl_step: torch.Tensor | None = None
             kl_stop = False
-            if self.desired_kl is not None and self.schedule == "adaptive":
+            if self.desired_kl is not None:
                 with torch.inference_mode():
                     kl_step = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)
                     kl_mean = kl_step.mean()
@@ -375,13 +377,17 @@ class SmoothPPO(PPO):
                     kl_bad = not math.isfinite(kl_val) or kl_val > self.desired_kl * 5.0
                     if math.isfinite(kl_val):
                         totals["kl"] += kl_val
-                    stop = self.adapt_learning_rate(kl_mean, updates)
-                    if self.is_multi_gpu:
-                        lr_tensor = torch.tensor(self.learning_rate, device=self.device)
-                        torch.distributed.broadcast(lr_tensor, src=0)
-                        self.learning_rate = lr_tensor.item()
-                    self.apply_adaptive_rate()
-                    kl_stop = stop or kl_bad
+                        kl_steps += 1
+                    if self.schedule == "adaptive":
+                        stop = self.adapt_learning_rate(kl_mean, updates)
+                        if self.is_multi_gpu:
+                            lr_tensor = torch.tensor(self.learning_rate, device=self.device)
+                            torch.distributed.broadcast(lr_tensor, src=0)
+                            self.learning_rate = lr_tensor.item()
+                        self.apply_adaptive_rate()
+                        kl_stop = stop or kl_bad
+                    else:
+                        kl_stop = kl_bad
 
             if ar1_accum is not None and rho_mb is not None:
                 self._accumulate_ar1_metrics(ar1_accum, kl_step, rho_mb, batch, dist, distribution_params, cond_entropy)
@@ -399,19 +405,19 @@ class SmoothPPO(PPO):
             value_loss = self.value_loss(batch)
             mean_entropy = entropy.mean()
             entropy_coef = self.entropy_coef
+            next_entropy_alpha = self.entropy_alpha
             if self.target_entropy is not None:
-                # 增广拉格朗日对偶目标熵：E[H(π)] >= H_target，积分项 α 消除稳态误差，比例项 ρ 抑制振荡
+                # 增广拉格朗日对偶目标熵：E[H(π)] >= H_target，先计算候选 α，待梯度检查通过后再提交
                 with torch.inference_mode():
                     global_entropy = mean_entropy.detach().clone()
                     if self.is_multi_gpu:
                         torch.distributed.all_reduce(global_entropy, op=torch.distributed.ReduceOp.SUM)
                         global_entropy /= self.gpu_world_size
                     deficit = self.target_entropy - float(global_entropy)
-                    self.entropy_alpha = min(self.entropy_alpha_max,
+                    next_entropy_alpha = min(self.entropy_alpha_max,
                                              max(0.0, self.entropy_alpha + self.entropy_dual_lr * deficit))
                 entropy_coef = min(self.entropy_alpha_max,
-                                   self.entropy_alpha + self.entropy_dual_rho * max(0.0, deficit))
-                totals["entropy_alpha"] += entropy_coef
+                                   next_entropy_alpha + self.entropy_dual_rho * max(0.0, deficit))
             loss = surrogate_loss + self.value_loss_coef * value_loss - entropy_coef * mean_entropy
             # 须在平滑正则再次前向覆盖 memory 之前计算
             phase = phase_accuracy = torch.zeros((), device=self.device)
@@ -422,17 +428,18 @@ class SmoothPPO(PPO):
             if self.stiffness_coef > 0:
                 stiffness, stiffness_residual = self.stiffness_loss(batch)
                 loss = loss + self.stiffness_coef * stiffness
+            height_vals: tuple[float, float] | None = None
             if self.spatial_start is not None:
                 assert batch.masks is not None
                 target = unpad_trajectories(batch.observations[HEIGHT_TARGET], batch.masks)
                 spatial = getattr(self._raw_actor, "spatial")
                 height_loss, height_error = spatial.height_loss(target, None, None)
                 loss = loss + self.height_coef * height_loss
-                totals["height"] += height_loss.detach().item()
-                totals["height_mae_mm"] += height_error.item()
+                height_vals = (height_loss.detach().item(), height_error.item())
+            extra_vals: dict[str, float] = {}
             for name, extra in self.extra_losses(batch, distribution_params, envs).items():
                 loss = loss + extra
-                totals[name] = totals.get(name, 0.) + extra.item()
+                extra_vals[name] = extra.item()
             smooth = torch.zeros((), device=self.device)
             if self.smooth_coef > 0:
                 smooth = self.smooth_loss(batch, clean_mean)
@@ -444,17 +451,23 @@ class SmoothPPO(PPO):
                 self.reduce_parameters()
             actor_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
             critic_norm = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-            grad_bad = torch.tensor(
-                0 if (bool(torch.isfinite(actor_norm)) and bool(torch.isfinite(critic_norm))) else 1,
-                dtype=torch.int32, device=self.device)
+            grad_bad = (~(torch.isfinite(actor_norm) & torch.isfinite(critic_norm))).to(torch.int32)
             if self.is_multi_gpu:
                 torch.distributed.all_reduce(grad_bad, op=torch.distributed.ReduceOp.MAX)
-            if int(grad_bad.item()) > 0:
+            if grad_bad.item():
                 self.optimizer.zero_grad()
                 logging.warning("Skipping optimizer step due to non-finite gradient norm.")
                 continue
             self.optimizer.step()
             updates += 1
+            if self.target_entropy is not None:
+                self.entropy_alpha = next_entropy_alpha
+                totals["entropy_alpha"] += entropy_coef
+            if height_vals is not None:
+                totals["height"] += height_vals[0]
+                totals["height_mae_mm"] += height_vals[1]
+            for name, val in extra_vals.items():
+                totals[name] = totals.get(name, 0.) + val
 
             totals["value"] += value_loss.item()
             totals["surrogate"] += surrogate_loss.item()
@@ -469,8 +482,8 @@ class SmoothPPO(PPO):
         totals = self.finish_update(totals)
         self.storage.clear()
         batch_slots = self.num_learning_epochs * self.num_mini_batches
-        result = {key: value / max(1, updates if key in ("kl", "entropy_alpha") else batch_slots)
-                  for key, value in totals.items()}
+        result = {key: value / max(1, kl_steps if key == "kl" else updates) for key, value in totals.items()}
+        result["update_frac"] = updates / max(1, batch_slots)
         if ar1_accum is not None:
             result.update(self._finalize_ar1_metrics(ar1_accum))
         return result
@@ -488,6 +501,7 @@ class SmoothPPO(PPO):
         phys_cnt = ~free_air
         finite_kl = torch.isfinite(kl_step)
         fine_kl, search_kl = fine & finite_kl, (~fine) & finite_kl
+        bnd_kl = (rho_2d[0] > 0.0) & finite_kl[0]
         base_std = getattr(dist, "base_std", None)
         zero = torch.zeros((), dtype=torch.float64, device=accum.device)
         log_bstd_sum = base_std.clamp_min(1e-8).log().sum(dtype=torch.float64) if base_std is not None else zero
@@ -510,6 +524,8 @@ class SmoothPPO(PPO):
             bstd_sum,
             cond_entropy.sum(dtype=torch.float64),
             dim_cnt,
+            torch.where(bnd_kl, kl_step[0], 0.0).sum(dtype=torch.float64),
+            bnd_kl.sum(dtype=torch.float64),
         )))
 
     def _finalize_ar1_metrics(self, accum: torch.Tensor) -> dict[str, float]:
@@ -519,6 +535,7 @@ class SmoothPPO(PPO):
         return {
             "kl_fine": a[0] / max(1.0, a[1]),
             "kl_search": a[2] / max(1.0, a[3]),
+            "kl_boundary": a[15] / max(1.0, a[16]),
             "ar1_rho": a[4] / max(1.0, a[5]),
             "ar1_fine_frac": a[6] / max(1.0, a[5]),
             "ar1_rho_contact": a[7] / max(1.0, a[8]),
@@ -532,13 +549,11 @@ class SmoothPPO(PPO):
         """按本批跨卡平均 KL 调整学习率（由 rank 0 广播）；返回 True 则提前结束本轮更新"""
         if self.gpu_global_rank == 0:
             kl_val = float(kl_mean.item())
-            if not math.isfinite(kl_val) or kl_val > self.desired_kl * 5.0:
-                # 触发熔断早停时加倍降速，防止 batch 0 上升 + batch 1 早停锁死在高 LR
-                self.learning_rate = max(self.actor_min_lr, self.learning_rate / 2.0)
-            elif kl_val > self.desired_kl * 2.0:
+            min_updates_to_increase = self.num_mini_batches if self.num_learning_epochs > 1 else 1
+            if not math.isfinite(kl_val) or kl_val > self.desired_kl * 2.0:
                 self.learning_rate = max(self.actor_min_lr, self.learning_rate / 1.5)
-            elif updates > 0 and 0.0 < kl_val < self.desired_kl / 2.0:
-                # updates == 0 时参数尚未更新，零更新回放的浮点残差 KL 不代表步长过小，禁止虚抬 LR
+            elif updates >= min_updates_to_increase and 0.0 < kl_val < self.desired_kl / 2.0:
+                # 第 0 epoch 参数距 θ_old 尚近，KL 天然偏小；满一轮后再允许提速，避免前半轮虚抬 LR 触发后半轮早停
                 self.learning_rate = min(self.actor_max_lr, self.learning_rate * 1.5)
         return False
 

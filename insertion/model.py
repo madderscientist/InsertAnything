@@ -234,23 +234,27 @@ class AR1ContactGate:
         step_delta = wrench - prev_wrench
         df = torch.linalg.vector_norm(delta[:, :3], dim=-1)
         dm = torch.linalg.vector_norm(delta[:, 3:], dim=-1)
+        step_quiet = ((torch.linalg.vector_norm(step_delta[:, :3], dim=-1) < self.tare_max_step_force)
+                      & (torch.linalg.vector_norm(step_delta[:, 3:], dim=-1) < self.tare_max_step_moment))
         entered = (df > self.enter_force) | (dm > self.enter_moment) | preloaded
-        low_residual = (df < self.exit_force) & (dm < self.exit_moment) & (~preloaded)
+        # tare 有效时按相对残差判定卸载；tare 因开局预载作废时脱离强预载且连续稳态即可确认卸载并重采，防死锁
+        low_residual = (~preloaded) & torch.where(
+            tare_valid, (df < self.exit_force) & (dm < self.exit_moment), step_quiet)
         quiet_steps = torch.where(first, quiet_steps, torch.where(low_residual, quiet_steps + 1, 0))
         confirmed_exit = quiet_steps >= self.exit_confirm_steps
         in_contact = torch.where(first, in_contact, torch.where(in_contact, ~confirmed_exit, entered))
 
-        # 初始化窗口内（如仿真 hard_start 第 1 帧传感器刷出真实预载）：直接置精调态且若存在强预载则作废首帧零偏
+        # 初始化窗口内（如仿真 hard_start 第 1 帧传感器刷出真实预载）：直接置精调态且若存在强预载则作废并清零首帧零偏
         in_init = step_count < self.init_steps
         init_contact = (~first) & in_init & in_contact
-        tare_valid = torch.where(init_contact & preloaded, False, tare_valid)
+        invalidate_tare = init_contact & preloaded
+        tare_valid = torch.where(invalidate_tare, False, tare_valid)
+        tare = torch.where(invalidate_tare[:, None], 0.0, tare)
         fine_conf = torch.where(init_contact, 1.0, fine_conf)
 
         # 预载回合在连续确认卸载后补采自由空间零偏；稳态低残差且低步间变化率时极慢 EMA 跟踪重力残差
         acquire_tare = (~first) & (~tare_valid) & (~in_contact) & confirmed_exit
-        steady_free = ((~in_init) & tare_valid & (~in_contact) & confirmed_exit
-                       & (torch.linalg.vector_norm(step_delta[:, :3], dim=-1) < self.tare_max_step_force)
-                       & (torch.linalg.vector_norm(step_delta[:, 3:], dim=-1) < self.tare_max_step_moment))
+        steady_free = (~in_init) & tare_valid & (~in_contact) & confirmed_exit & step_quiet
         tare = torch.where(acquire_tare[:, None], wrench,
                            torch.where(steady_free[:, None], tare + self.tare_alpha * delta, tare))
         tare_valid = tare_valid | acquire_tare

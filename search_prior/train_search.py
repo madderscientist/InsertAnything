@@ -233,6 +233,7 @@ def main() -> None:
             ("--gsde-temporal-mode", "temporal_mode", args.gsde_temporal_mode, "block"),
             ("--gsde-gate-mode", "gate_mode", args.gsde_gate_mode, "contact"),
             ("--gsde-max-rho", "max_rho", args.gsde_max_rho, None),
+            ("--gsde-resample-steps", "resample_steps", args.gsde_resample_steps, 25),
         ):
             if any(a == flag or a.startswith(flag + "=") for a in argv):
                 existing = existing_dist.get(key, default)

@@ -819,11 +819,12 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         from insertion.model import AR1ContactGate
 
         gate = AR1ContactGate(24.0 / 26.0)
-        # env 0: 自由空间开局（0.10 静态零偏）；env 1: 真机首帧力矩预载；env 2: 仿真 hard_start（首帧 0，第 1 帧刷出预载）
+        # env 0: 自由空间开局（0.10 静态零偏）；env 1: 真机首帧力矩预载；
+        # env 2: 仿真 hard_start（首帧 0.10 > exit_force，第 1 帧刷出预载 0.55，后续卸载至 0.0 不得因残留 tare 死锁）
         obs0 = torch.zeros(3, 13)
         obs0[0, 7] = 0.10
         obs0[1, 10] = 0.40  # 纯力矩预载 > 0.30
-        obs0[2, 7] = 0.08
+        obs0[2, 7] = 0.10
         # 初始化窗口前 2 帧严格 ρ=0
         torch.testing.assert_close(gate.step(obs0), torch.zeros(3, 1))
         obs1 = obs0.clone()
@@ -846,17 +847,21 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         obs_hyst[0, 7] = 0.21
         self.assertAlmostEqual(float(gate.step(obs_hyst)[0, 0]), 0.0, places=5)
 
-        # 卸载确认：需连续 3 帧低残差才退出接触态，第 1/2 帧仍停在接触态 ρ=0
+        # 卸载确认：env 0 (tare_valid=True) 需连续 3 帧低残差退出；env 1/2 (失效 tare) 跳变帧后连续 3 帧稳态重采 tare
         obs_free = torch.zeros(3, 13)
         obs_free[0, 7] = 0.10
-        obs_free[1, 7] = 0.04
-        obs_free[2, 7] = 0.05
+        obs_free[1, 7] = 0.18  # 非零静态零偏 > exit_force，测试失效 tare 也能正确补采
+        obs_free[2, 7] = 0.00  # 相对首帧 0.10 差值 0.10 > exit_force，验证清零失效 tare 后不死锁
         self.assertAlmostEqual(float(gate.step(obs_free)[0, 0]), 0.0, places=5)
         self.assertAlmostEqual(float(gate.step(obs_free)[0, 0]), 0.0, places=5)
-        # 第 3 帧确认卸载并开始以 exit_rate=0.125 平滑回退（共 8 帧回满 max_rho）
+        # 第 3 帧 env 0 确认卸载并开始以 exit_rate=0.125 平滑回退
         rho_exit = gate.step(obs_free)
         self.assertAlmostEqual(float(rho_exit[0, 0]), 0.125 * 24.0 / 26.0, places=5)
+        # 第 4 帧 env 1/2 满足 3 帧稳态并补采 tare
+        rho_exit = gate.step(obs_free)
         self.assertEqual(gate.tare_valid.tolist(), [True, True, True])
+        self.assertAlmostEqual(float(rho_exit[1, 0]), 0.125 * 24.0 / 26.0, places=5)
+        self.assertAlmostEqual(float(rho_exit[2, 0]), 0.125 * 24.0 / 26.0, places=5)
         for _ in range(7):
             rho_exit = gate.step(obs_free)
         torch.testing.assert_close(rho_exit, torch.full((3, 1), 24.0 / 26.0), atol=1e-5, rtol=1e-5)
@@ -1089,7 +1094,7 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         # 6) 完整执行第 2 轮 SmoothPPO.update()，核验全部跨卡归约口径诊断项并确认确定性 JIT 等价
         losses = alg.update()
         for key in ("ar1_rho", "ar1_rho_air", "ar1_rho_contact", "ar1_fine_frac",
-                    "base_std_geo", "base_std", "cond_entropy", "kl_search", "kl_fine"):
+                    "base_std_geo", "base_std", "cond_entropy", "kl_search", "kl_fine", "kl_boundary", "update_frac"):
             self.assertIn(key, losses)
             self.assertTrue(np.isfinite(losses[key]))
         self.assertGreater(losses["ar1_rho_air"], losses["ar1_rho_contact"])
@@ -1126,15 +1131,18 @@ class RuntimeAndDistributedTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             GSDEDistribution(6, temporal_mode="block", gate_enter_force=0.20)
 
-        # 8) batch 0 (updates == 0) 零更新浮点残差 KL 禁止虚抬 LR；超 5×desired_kl 熔断时加倍降速避免死循环
+        # 8) 第 0 epoch (updates < num_mini_batches) 低 KL 禁止虚抬 LR；满 1 epoch 后才允许提速；高/非有限 KL 降速
+        self.assertAlmostEqual(losses["update_frac"], 1.0)
         alg.learning_rate = 1e-3
         alg.actor_max_lr = 1.2e-3
         alg.adapt_learning_rate(torch.tensor(1e-12), updates=0)
         self.assertAlmostEqual(alg.learning_rate, 1e-3)
-        alg.adapt_learning_rate(torch.tensor(1e-12), updates=1)
+        alg.adapt_learning_rate(torch.tensor(1e-4), updates=mini_batches - 1)
+        self.assertAlmostEqual(alg.learning_rate, 1e-3)
+        alg.adapt_learning_rate(torch.tensor(1e-4), updates=mini_batches)
         self.assertAlmostEqual(alg.learning_rate, 1.2e-3)
-        alg.adapt_learning_rate(torch.tensor(0.5), updates=1)
-        self.assertAlmostEqual(alg.learning_rate, 6e-4)
+        alg.adapt_learning_rate(torch.tensor(float("nan")), updates=mini_batches)
+        self.assertAlmostEqual(alg.learning_rate, 1.2e-3 / 1.5)
 
 
 if __name__ == "__main__":
