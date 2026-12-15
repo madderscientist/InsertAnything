@@ -299,3 +299,402 @@ class SpatialMemoryTests(unittest.TestCase):
             self.assertFalse(contract["spatial_memory"]["height_head_exported"])
             self.assertEqual(contract["onnx"]["inputs"]["grid_in"], [1, 48, 48, 8])
             self.assertEqual(contract["onnx"]["outputs"]["grid_out"], [1, 48, 48, 8])
+
+    def test_normalized_detached_spatial_memory_export_and_decoupled_ppo_controls(self):
+        torch.manual_seed(41)
+        steps, n = 10, 3
+        m = SpatialMemory(4, normalize_read=True, detach_coarse=True)
+        ref = copy.deepcopy(m)
+        latent = torch.randn(steps, n, 4, requires_grad=True)
+        other = latent.detach().clone().requires_grad_()
+        xy = torch.randn(steps, n, 2) * 0.001
+        dones = torch.zeros(steps, n, dtype=torch.bool)
+        dones[4, 1] = True
+        grid = torch.randn(n, GRID**2, CHANNELS) * 0.1
+
+        def pooled(h):
+            return h.reshape(n, COARSE, BLOCK, COARSE, BLOCK, CHANNELS).sum((2, 4)).reshape(n, COARSE**2, CHANNELS)
+
+        features = m(latent, xy, (grid, pooled(grid), dones))
+        grad = torch.randn_like(features)
+        (grad * features).sum().backward()
+
+        reference = []
+        g = grid.clone()
+        for step in range(steps):
+            if step:
+                g = g * (~dones[step - 1])[:, None, None]
+            cell, offset, valid = local_patch(xy[step])
+            evidence = ref.evidence(other[step])[:, None] + ref.offset(offset.clamp(-3, 3))
+            gate, candidate = ref.write(torch.nn.functional.elu(evidence)).chunk(2, -1)
+            index = cell[..., None].expand(-1, -1, CHANNELS)
+            old = g.gather(1, index)
+            written = torch.ones_like(gate[..., :1])
+            gate = torch.cat((gate.sigmoid(), written), -1)
+            candidate = torch.cat((candidate.tanh(), written), -1)
+            new = old + gate * valid[..., None] * (candidate - old)
+            g = g.scatter(1, index, new)
+            # detach_coarse=True 仅在粗网格路径截断梯度，局部 3×3 路径保留精确梯度
+            read = torch.cat(((new * valid[..., None]).flatten(1),
+                              (pooled(g).detach() / (BLOCK * BLOCK)).flatten(1),
+                              (xy[step] / 0.024).clamp(-2, 2)), -1)
+            reference.append(ref.read(read))
+        reference = torch.stack(reference)
+        (grad * reference).sum().backward()
+        torch.testing.assert_close(features, reference, rtol=2e-5, atol=3e-6)
+        torch.testing.assert_close(latent.grad, other.grad, rtol=2e-5, atol=3e-6)
+        torch.testing.assert_close(m.write.weight.grad, ref.write.weight.grad, rtol=2e-5, atol=3e-6)
+
+        # 验证 normalize_read=True 的 JIT / ONNX 导出逐位等价
+        obs1 = TensorDict({"actor": torch.zeros(1, 13)}, [1])
+        actor_cfg = {
+            "hidden_dims": (16,), "rnn_hidden_dim": 12, "rnn_type": "mingru",
+            "memory_dims": 13, "spatial_memory": True,
+            "spatial_normalize": True, "spatial_detach_coarse": True,
+            "distribution_cfg": {"class_name": GSDE_DISTRIBUTION, "temporal_mode": "ar1", "gate_mode": "contact"},
+        }
+        actor = SkipRNNModel(obs1, {"actor": ["actor"]}, "actor", 6, **copy.deepcopy(actor_cfg)).eval()
+        jit_model = torch.jit.script(actor.as_jit().eval())
+        actor.reset()
+        jit_model.reset()
+        with torch.inference_mode():
+            for step in range(8):
+                x = torch.randn(1, 13) * 0.005
+                torch.testing.assert_close(actor(TensorDict({"actor": x}, [1])), jit_model(x), rtol=1e-5, atol=1e-5)
+                if step == 3:
+                    actor.reset()
+                    jit_model.reset()
+        if importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"):
+            with tempfile.TemporaryDirectory() as tmp:
+                ckpt = Path(tmp) / "checkpoint.pt"
+                out = Path(tmp) / "onnx_norm"
+                torch.save({
+                    "iter": 9, "actor_state_dict": actor.state_dict(),
+                    "infos": {
+                        "contract": {"version": 1, "actor_dimension": 13},
+                        "environment": {"name": "unit_test"},
+                        "runner": {"actor": {**actor_cfg, "class_name": SKIP_RNN_MODEL}},
+                    },
+                }, ckpt)
+                report = export_onnx(ckpt, out, samples=100)
+                self.assertLess(report["action_max_absolute_error"], 1e-5)
+                self.assertLess(report["grid_max_absolute_error"], 1e-5)
+
+        # 验证 SmoothPPO 下 spatial_lr_scale、独立梯度限幅、及跨参数分组 save/load 动量逐张量对齐
+        n_env, rollout_steps = 4, 6
+        groups = {"actor": ["actor"], "critic": ["critic"]}
+        def make_obs():
+            p = torch.randn(n_env, 13) * 0.003
+            return TensorDict({"actor": p, "critic": torch.randn(n_env, 19), "free_air": torch.ones(n_env, 1),
+                               "noise_scale": torch.ones(n_env, 1), "phase": torch.zeros(n_env, 1, dtype=torch.long),
+                               HEIGHT_TARGET: -torch.rand(n_env, CELLS) * 0.02}, [n_env])
+        sample = make_obs()
+        actor_tr = SkipRNNModel(sample, groups, "actor", 6, **copy.deepcopy(actor_cfg))
+        critic_tr = SkipRNNModel(sample, groups, "critic", 1, hidden_dims=(16,), rnn_hidden_dim=12)
+        storage = RolloutStorage("rl", n_env, rollout_steps, sample, [6])
+        ppo = SmoothPPO(actor_tr, critic_tr, storage, num_learning_epochs=2, num_mini_batches=2,
+                        learning_rate=1e-4, phase_coef=0.1, smooth_coef=0.01, height_coef=0.15,
+                        target_std=0.2, std_lr_scale=0.8, spatial_lr_scale=0.25, spatial_max_grad_norm=0.5)
+        self.assertEqual([round(g["lr"] / 1e-4, 4) for g in ppo.optimizer.param_groups[:4]], [1.0, 0.8, 0.25, 1.0])
+        with torch.inference_mode():
+            for _ in range(rollout_steps):
+                ppo.act(sample)
+                sample = make_obs()
+                ppo.process_env_step(sample, torch.randn(n_env), torch.zeros(n_env, dtype=torch.uint8), {})
+            ppo.compute_returns(sample)
+        metrics = ppo.update()
+        self.assertIn("actor_grad_norm", metrics)
+        self.assertIn("spatial_grad_norm", metrics)
+        self.assertGreater(metrics["actor_grad_norm"], 0.0)
+        self.assertGreater(metrics["spatial_grad_norm"], 0.0)
+
+        # 验证分模块裁剪隔离：spatial 梯度极大时完全不挤压主干梯度
+        for p in ppo.actor_main_params:
+            p.grad = torch.full_like(p, 1e-4)
+        for p in ppo.spatial_params:
+            p.grad = torch.full_like(p, 10.0)
+        main_before = [p.grad.clone() for p in ppo.actor_main_params if p.grad is not None]
+        torch.nn.utils.clip_grad_norm_(ppo.actor_main_params, ppo.max_grad_norm)
+        torch.nn.utils.clip_grad_norm_(ppo.spatial_params, ppo.spatial_max_grad_norm)
+        for p, before in zip(ppo.actor_main_params, main_before, strict=True):
+            assert p.grad is not None
+            torch.testing.assert_close(p.grad, before)
+        spatial_after_norm = torch.linalg.vector_norm(
+            torch.stack([torch.linalg.vector_norm(p.grad) for p in ppo.spatial_params if p.grad is not None]))
+        self.assertAlmostEqual(float(spatial_after_norm), 0.5, places=5)
+
+        # 3 组 -> 1 组 -> 2 组 (spatial only) 跨分组加载，校验 Adam exp_avg 按原参数逐张量一致
+        saved3 = ppo.save()
+        orig_exp_avg = {}
+        for p in actor_tr.parameters():
+            orig_exp_avg[id(p)] = ppo.optimizer.state[p]["exp_avg"].clone()
+        for scales in ((1.0, 1.0), (1.0, 0.25), (0.8, 0.25)):
+            a2 = SkipRNNModel(sample, groups, "actor", 6, **copy.deepcopy(actor_cfg))
+            c2 = SkipRNNModel(sample, groups, "critic", 1, hidden_dims=(16,), rnn_hidden_dim=12)
+            p2 = SmoothPPO(a2, c2, RolloutStorage("rl", n_env, rollout_steps, sample, [6]),
+                           learning_rate=1e-4, phase_coef=0.1, height_coef=0.15,
+                           target_std=0.2, std_lr_scale=scales[0], spatial_lr_scale=scales[1])
+            p2.load(copy.deepcopy(saved3), None, True)
+            for p_orig, p_new in zip(actor_tr.parameters(), a2.parameters(), strict=True):
+                torch.testing.assert_close(p2.optimizer.state[p_new]["exp_avg"], orig_exp_avg[id(p_orig)])
+
+        # P1-1: detach_memory=True 严格切断空间写入与 height_loss 对上游 RNN latent 的反向传播
+        m_iso = SpatialMemory(4, normalize_read=True, detach_coarse=True, detach_memory=True)
+        lat_iso = torch.randn(steps, n, 4, requires_grad=True)
+        feat_iso = m_iso(lat_iso, xy, (grid, pooled(grid), dones))
+        h_iso, _ = m_iso.height_loss(torch.zeros(steps, n, CELLS))
+        (feat_iso.sum() + h_iso).backward()
+        self.assertIsNone(lat_iso.grad)
+        assert m_iso.evidence.weight.grad is not None and m_iso.write.weight.grad is not None
+        self.assertGreater(float(m_iso.evidence.weight.grad.abs().max()), 1e-6)
+        self.assertGreater(float(m_iso.write.weight.grad.abs().max()), 1e-6)
+
+        # P1-3 & P1-4: load_cfg={"optimizer": False} 跳过优化器重排，且越界 LR 自动钳位到 [actor_min_lr, actor_max_lr]
+        a3 = SkipRNNModel(sample, groups, "actor", 6, **copy.deepcopy(actor_cfg))
+        c3 = SkipRNNModel(sample, groups, "critic", 1, hidden_dims=(16,), rnn_hidden_dim=12)
+        p3 = SmoothPPO(a3, c3, RolloutStorage("rl", n_env, rollout_steps, sample, [6]),
+                       learning_rate=1e-4, actor_min_lr=1e-5, actor_max_lr=1e-3,
+                       phase_coef=0.1, height_coef=0.0, target_std=0.2, std_lr_scale=0.8, spatial_lr_scale=0.25)
+        bad_opt_ckpt = copy.deepcopy(saved3)
+        bad_opt_ckpt["optimizer_state_dict"]["param_groups"] = [{"params": [0], "lr": 1e-4}]
+        p3.load(bad_opt_ckpt, {"actor": True, "critic": True, "optimizer": False}, True)
+        self.assertEqual(len(p3.optimizer.state), 0)
+        # 省略 optimizer 键同样跳过优化器加载与重排
+        p3.load(bad_opt_ckpt, {"actor": True, "critic": True}, True)
+        self.assertEqual(len(p3.optimizer.state), 0)
+
+        oob_ckpt = copy.deepcopy(saved3)
+        oob_ckpt["optimizer_state_dict"]["param_groups"][0]["lr"] = 2e-6
+        p3.load(oob_ckpt, None, True)
+        self.assertAlmostEqual(p3.learning_rate, 1e-5)
+        self.assertAlmostEqual(p3.optimizer.param_groups[0]["lr"], 1e-5)
+        self.assertAlmostEqual(p3.optimizer.param_groups[2]["lr"], 2.5e-6)
+
+        # P1-5 & P2-2: height_coef=0 时 height.weight.grad 保持 None，即便已有非零 Adam 动量也严格不漂移；
+        # 且无 HEIGHT_TARGET 时不返回虚假的 height=0 / height_mae_mm=0 指标；reset() 清除缓存
+        assert a3.spatial is not None
+        h_before = a3.spatial.height.weight.detach().clone()
+        self.assertIn(a3.spatial.height.weight, p3.optimizer.state)
+        with torch.inference_mode():
+            for _ in range(rollout_steps):
+                p3.act(sample)
+                sample = make_obs()
+                p3.process_env_step(sample, torch.randn(n_env), torch.zeros(n_env, dtype=torch.uint8), {})
+            p3.compute_returns(sample)
+        p3.update()
+        self.assertIsNone(a3.spatial.height.weight.grad)
+        torch.testing.assert_close(a3.spatial.height.weight, h_before)
+        a3.spatial.reset()
+        self.assertIsNone(a3.spatial.patch_prediction)
+        self.assertIsNone(a3.spatial.patch_valid)
+
+        no_label_obs = sample.exclude(HEIGHT_TARGET)
+        a4 = SkipRNNModel(no_label_obs, groups, "actor", 6, **copy.deepcopy(actor_cfg))
+        c4 = SkipRNNModel(no_label_obs, groups, "critic", 1, hidden_dims=(16,), rnn_hidden_dim=12)
+        p4 = SmoothPPO(a4, c4, RolloutStorage("rl", n_env, rollout_steps, no_label_obs, [6]),
+                       num_learning_epochs=1, num_mini_batches=2, height_coef=0.0, phase_coef=0.0)
+        with torch.inference_mode():
+            for _ in range(rollout_steps):
+                p4.act(no_label_obs)
+                p4.process_env_step(no_label_obs, torch.randn(n_env), torch.zeros(n_env, dtype=torch.uint8), {})
+            p4.compute_returns(no_label_obs)
+        m4 = p4.update()
+        self.assertNotIn("height", m4)
+        self.assertNotIn("height_mae_mm", m4)
+
+        # Round-2 P1-1: 多卡稀疏计数 (world_size=4, global N=1) 不得对 divisor 二次截断
+        m_sp = SpatialMemory(4, normalize_read=True, detach_coarse=True, detach_memory=True)
+        m_sp.patch_prediction = torch.tensor([[1.0, 0.0]], requires_grad=True)
+        m_sp.patch_valid = torch.tensor([[True, False]])
+        # divisor = global_N / W = 1 / 4 = 0.25，经 4 卡平均梯度后有效系数须为 (1/0.25)/4 == 1.0
+        loss_sp, mae_sp = m_sp.height_loss(torch.zeros(1, 2), None, torch.tensor(0.25))
+        loss_sp.backward()
+        assert m_sp.patch_prediction.grad is not None
+        # Smooth L1 beta=0.1 在 error=1.0 处导数为 1.0，未截断时本卡梯度 4.0，4 卡平均后严格为 1.0
+        self.assertAlmostEqual(float(m_sp.patch_prediction.grad[0, 0]) / 4.0, 1.0, places=5)
+        self.assertAlmostEqual(float(mae_sp) / 4.0, 10.0, places=4)
+
+        # Round-2 P1-2: 真正走 SmoothPPO.update() 的多卡 gpu_totals 归约路径（模拟 rank0 + rank1 聚合）
+        from unittest.mock import patch
+        p4.learning_rate = 1e-5
+        p4.apply_adaptive_rate()
+        p4.is_multi_gpu = True
+        p4.gpu_world_size = 2
+        p4.gpu_global_rank = 0
+        reduced_totals = []
+        reduced_ar1 = []
+        def fake_all_reduce(tensor, op=None):
+            del op
+            if tensor.ndim == 1 and tensor.dtype == torch.float64 and tensor.numel() == 10:
+                # gpu_totals (8 基础 + actor_grad_norm + spatial_grad_norm): 模拟 rank1 = 3*rank0 -> 均值 2*rank0
+                reduced_totals.append(tensor.clone())
+                tensor.mul_(4.0)
+            elif tensor.ndim == 1 and tensor.dtype == torch.float64 and tensor.numel() == 17:
+                reduced_ar1.append(tensor.clone())
+                tensor.mul_(2.0)
+            elif tensor.ndim == 0 and tensor.dtype != torch.int32:
+                tensor.mul_(2.0)
+        def fake_broadcast(tensor, src=0):
+            del tensor, src
+        with torch.inference_mode():
+            for _ in range(rollout_steps):
+                p4.act(no_label_obs)
+                p4.process_env_step(no_label_obs, torch.randn(n_env), torch.zeros(n_env, dtype=torch.uint8), {})
+            p4.compute_returns(no_label_obs)
+        with (patch.object(p4, "reduce_parameters"),
+              patch("torch.distributed.all_reduce", side_effect=fake_all_reduce),
+              patch("torch.distributed.broadcast", side_effect=fake_broadcast)):
+            m4_ddp = p4.update()
+        self.assertEqual(len(reduced_totals), 1)
+        self.assertEqual(len(reduced_ar1), 1)
+        self.assertAlmostEqual(m4_ddp["update_frac"], 1.0)
+        self.assertGreater(m4_ddp["value"], 0.0)
+        # 未归约时 value = reduced_totals[0][0] / 2；经 all_reduce(*4)/2 归约后严格为 2 倍（即 reduced_totals[0][0]）
+        self.assertAlmostEqual(m4_ddp["value"], float(reduced_totals[0][0]), places=5)
+        p4.is_multi_gpu = False
+        p4.gpu_world_size = 1
+
+        # Round-2 P1-4: steps=1 循环更新显式报错
+        st1 = RolloutStorage("rl", n_env, 1, no_label_obs, [6])
+        p_step1 = SmoothPPO(a4, c4, st1, num_learning_epochs=1, num_mini_batches=2, height_coef=0.0)
+        with self.assertRaisesRegex(ValueError, "num_steps_per_env >= 2"):
+            next(p_step1._recurrent_mini_batches())
+
+        # P1-2 & Round-2 P1-3: 已有目录续训传入冲突参数必须抛 ValueError，CLI 缩写必须被 allow_abbrev=False 拒绝
+        from search_prior.train_search import main as search_main
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "spatial_conflict"
+            with patch("sys.argv", ["train_search.py", "--gpus", "2", "--envs-per-shape", "32",
+                                    "--mini-batches", "16", "--spatial-memory", "--height-coef", "0.15",
+                                    "--prepare-only", "--output", str(out_dir)]):
+                search_main()
+            for bad_args, regex in (
+                (["--spatial-lr-scale", "0.5"], "spatial_lr_scale"),
+                (["--spatial-max-grad-norm=1.0"], "spatial_max_grad_norm"),
+                (["--height-coef", "0.5"], "height_coef"),
+                (["--actor-max-lr", "0.01"], "actor_max_lr"),
+            ):
+                with (patch("sys.argv", ["train_search.py", "--prepare-only", "--output", str(out_dir), *bad_args]),
+                      self.assertRaisesRegex(ValueError, regex)):
+                    search_main()
+            # 传入与生效默认值一致的 --gsde-max-rho 不应误报冲突
+            with patch("sys.argv", ["train_search.py", "--prepare-only", "--output", str(out_dir),
+                                    "--gsde-max-rho", str(24.0 / 26.0)]):
+                search_main()
+            # CLI 缩写禁止绕过冲突校验（argparse allow_abbrev=False 抛出 SystemExit）
+            with (patch("sys.argv", ["train_search.py", "--prepare-only", "--output", str(out_dir), "--spatial-lr=0.5"]),
+                  self.assertRaises(SystemExit)):
+                search_main()
+
+    def test_v21_masked_mean_global_credit_memory_grad_scale_and_export(self):
+        from unittest.mock import patch
+        from search_prior.train_search import main as search_main
+
+        torch.manual_seed(73)
+        # 1) 验证 _pool_coarse(masked_mean) 的前向满幅度与反向恒等 1/64 导数（消除 n=1 处 64x 放大）
+        m = SpatialMemory(6, normalize_read=True, coarse_pooling="masked_mean",
+                          coarse_grad_scale=1.0, memory_grad_scale=0.1)
+        s_leaf = torch.zeros(1, COARSE**2, CHANNELS, requires_grad=True)
+        with torch.no_grad():
+            # 块 0: n=1; 块 1: n=9; 块 2: n=0 (空块)
+            s_leaf[0, 0, :7] = 0.5
+            s_leaf[0, 0, 7] = 1.0
+            s_leaf[0, 1, :7] = 4.5
+            s_leaf[0, 1, 7] = 9.0
+        pooled_feat = m._pool_coarse(s_leaf, training_replay=True)
+        # 前向：块 0 和块 1 内容均值均为 0.5（满幅度，不随 n 衰减）；覆盖通道分别为 1/64 与 9/64；空块全 0
+        torch.testing.assert_close(pooled_feat[0, 0, :7], torch.full((7,), 0.5))
+        torch.testing.assert_close(pooled_feat[0, 1, :7], torch.full((7,), 0.5))
+        torch.testing.assert_close(pooled_feat[0, 2], torch.zeros(CHANNELS))
+        self.assertAlmostEqual(float(pooled_feat[0, 0, 7]), 1.0 / 64.0, places=6)
+        self.assertAlmostEqual(float(pooled_feat[0, 1, 7]), 9.0 / 64.0, places=6)
+        # 反向：对 S_{b,0:7} 的导数在 n=1 与 n=9 处严格同为 1/64，空块 n=0 处严格为 0
+        pooled_feat.sum().backward()
+        assert s_leaf.grad is not None
+        torch.testing.assert_close(s_leaf.grad[0, 0, :7], torch.full((7,), 1.0 / 64.0))
+        torch.testing.assert_close(s_leaf.grad[0, 1, :7], torch.full((7,), 1.0 / 64.0))
+        torch.testing.assert_close(s_leaf.grad[0, 2, :7], torch.zeros(7))
+
+        # 2) 验证离开 A 区走到远处 B 区后，末步全局读出能把真实非零端到端梯度传回第 0 步 A 区写入
+        steps, n = 8, 2
+        m_full = SpatialMemory(6, normalize_read=True, coarse_pooling="masked_mean",
+                               coarse_grad_scale=1.0, memory_grad_scale=1.0)
+        m_scaled = copy.deepcopy(m_full)
+        m_scaled.memory_grad_scale = 0.1
+        lat_full = torch.randn(steps, n, 6, requires_grad=True)
+        lat_scaled = lat_full.detach().clone().requires_grad_(True)
+        xy = torch.zeros(steps, n, 2)
+        xy[0] = torch.tensor([[-0.015, -0.015], [-0.015, -0.015]])  # t=0 在左下 A 区写入
+        xy[1:] = torch.tensor([[0.015, 0.015], [0.015, 0.015]])     # t>=1 移到右上 B 区（与 A 区零局部重叠）
+        dones = torch.zeros(steps, n, dtype=torch.bool)
+        g0 = torch.zeros(n, GRID**2, CHANNELS)
+        c0 = torch.zeros(n, COARSE**2, CHANNELS)
+        out_full = m_full(lat_full, xy, (g0, c0, dones))
+        out_scaled = m_scaled(lat_scaled, xy, (g0, c0, dones))
+        # 前向逐位一致
+        torch.testing.assert_close(out_scaled, out_full)
+        # 仅对末步 B 区读出反传：t=0 的 A 区 latent 必须收到来自全局粗块的非零梯度，且 m_scaled 精确为 0.1x
+        probe_grad = torch.randn_like(out_full[-1])
+        (out_full[-1] * probe_grad).sum().backward()
+        (out_scaled[-1] * probe_grad).sum().backward()
+        assert lat_full.grad is not None and lat_scaled.grad is not None
+        self.assertGreater(float(lat_full.grad[0].abs().max()), 1e-5)
+        torch.testing.assert_close(lat_scaled.grad, 0.1 * lat_full.grad, atol=1e-6, rtol=1e-5)
+        assert m_full.evidence.weight.grad is not None and m_scaled.evidence.weight.grad is not None
+        torch.testing.assert_close(m_scaled.evidence.weight.grad, m_full.evidence.weight.grad, atol=1e-6, rtol=1e-5)
+
+        # 3) 验证 v2.1 masked_mean 的 JIT 与 ONNX 导出数值等价
+        obs1 = TensorDict({"actor": torch.zeros(1, 13)}, [1])
+        actor_cfg = {
+            "hidden_dims": (16,), "rnn_hidden_dim": 12, "rnn_type": "mingru",
+            "memory_dims": 13, "spatial_memory": True, "spatial_normalize": True,
+            "spatial_coarse_pooling": "masked_mean",
+            "spatial_coarse_grad_scale": 1.0, "spatial_memory_grad_scale": 0.1,
+            "distribution_cfg": {"class_name": GSDE_DISTRIBUTION, "temporal_mode": "ar1", "gate_mode": "contact"},
+        }
+        actor = SkipRNNModel(obs1, {"actor": ["actor"]}, "actor", 6, **copy.deepcopy(actor_cfg)).eval()
+        jit_model = torch.jit.script(actor.as_jit().eval())
+        actor.reset()
+        jit_model.reset()
+        with torch.inference_mode():
+            for step in range(14):
+                x = torch.randn(1, 13) * 0.006
+                torch.testing.assert_close(actor(TensorDict({"actor": x}, [1])), jit_model(x), rtol=1e-5, atol=1e-5)
+                if step == 6:
+                    actor.reset()
+                    jit_model.reset()
+        if importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"):
+            with tempfile.TemporaryDirectory() as tmp:
+                ckpt = Path(tmp) / "checkpoint.pt"
+                out = Path(tmp) / "onnx_v21"
+                torch.save({
+                    "iter": 11, "actor_state_dict": actor.state_dict(),
+                    "infos": {
+                        "contract": {"version": 1, "actor_dimension": 13},
+                        "environment": {"name": "unit_test"},
+                        "runner": {"actor": {**actor_cfg, "class_name": SKIP_RNN_MODEL}},
+                    },
+                }, ckpt)
+                report = export_onnx(ckpt, out, samples=100)
+                self.assertLess(report["action_max_absolute_error"], 1e-5)
+                self.assertLess(report["grid_max_absolute_error"], 1e-5)
+
+        # 4) 验证 train_search 默认生成 v2.1 配置且续训校验拦截冲突的 pooling / grad_scale
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "v21_cfg"
+            with patch("sys.argv", ["train_search.py", "--gpus", "2", "--envs-per-shape", "32",
+                                    "--mini-batches", "16", "--spatial-memory", "--height-coef", "0.15",
+                                    "--prepare-only", "--output", str(out_dir)]):
+                search_main()
+            saved_actor = json.loads((out_dir / "config.json").read_text())["runner"]["actor"]
+            self.assertEqual(saved_actor["spatial_coarse_pooling"], "masked_mean")
+            self.assertAlmostEqual(saved_actor["spatial_coarse_grad_scale"], 1.0)
+            self.assertAlmostEqual(saved_actor["spatial_memory_grad_scale"], 0.1)
+            for bad_args, regex in (
+                (["--spatial-coarse-pooling", "sum"], "spatial_coarse_pooling"),
+                (["--spatial-coarse-grad-scale", "0.0"], "spatial_coarse_grad_scale"),
+                (["--spatial-memory-grad-scale", "0.25"], "spatial_memory_grad_scale"),
+            ):
+                with (patch("sys.argv", ["train_search.py", "--prepare-only", "--output", str(out_dir), *bad_args]),
+                      self.assertRaisesRegex(ValueError, regex)):
+                    search_main()

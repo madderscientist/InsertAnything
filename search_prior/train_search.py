@@ -120,8 +120,18 @@ def search_runner(args: argparse.Namespace) -> dict:
     if getattr(args, "critic_rnn_layers", None) is not None:
         runner["critic"]["rnn_num_layers"] = args.critic_rnn_layers
     if getattr(args, "spatial_memory", False):
-        runner["actor"]["spatial_memory"] = True
-        runner["algorithm"]["height_coef"] = args.height_coef
+        runner["actor"].update(
+            spatial_memory=True,
+            spatial_normalize=True,
+            spatial_coarse_pooling=getattr(args, "spatial_coarse_pooling", "masked_mean"),
+            spatial_coarse_grad_scale=getattr(args, "spatial_coarse_grad_scale", 1.0),
+            spatial_memory_grad_scale=getattr(args, "spatial_memory_grad_scale", 0.1),
+        )
+        runner["algorithm"].update(
+            height_coef=args.height_coef,
+            spatial_lr_scale=getattr(args, "spatial_lr_scale", 0.25),
+            spatial_max_grad_norm=getattr(args, "spatial_max_grad_norm", 0.5),
+        )
     if not getattr(args, "legacy_encoding", False):
         encoding = [list(g) for g in INSERTION_OBS_ENCODING]
         if getattr(args, "action_observation", False):
@@ -154,6 +164,12 @@ def search_runner(args: argparse.Namespace) -> dict:
 
 
 def prepare(args: argparse.Namespace) -> None:
+    if args.steps < 2:
+        raise ValueError("recurrent PPO requires --steps >= 2")
+    for name in ("spatial_coarse_grad_scale", "spatial_memory_grad_scale"):
+        val = getattr(args, name, None)
+        if val is not None and not (math.isfinite(val) and 0.0 <= val <= 1.0):
+            raise ValueError(f"--{name.replace('_', '-')} must be finite and in [0, 1]")
     devices = [f"cuda:{i}" for i in range(args.gpus)]
     cfg = search_config(args)
     runner = search_runner(args)
@@ -168,7 +184,8 @@ def prepare(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     parser.add_argument("--output", type=Path, default=Path("runs/search/baseline"))
     parser.add_argument("--gpus", type=int, default=2)
     parser.add_argument("--envs-per-shape", type=int, default=4096)
@@ -209,8 +226,18 @@ def main() -> None:
     parser.add_argument("--spatial-memory", action="store_true",
                         help="learn a locally updated latent grid with a surface-height decoder")
     parser.add_argument("--height-coef", type=float, default=0.5, help="local surface-height auxiliary loss weight")
-    parser.add_argument("--rim-probability", type=float, default=0.0,
-                        help="per-episode probability of a raised rim around the opening")
+    parser.add_argument("--spatial-coarse-pooling", choices=("sum", "masked_mean"), default="masked_mean",
+                        help="coarse 6x6 pooling mode: written-cell masked mean + coverage (default) or legacy sum/scale")
+    parser.add_argument("--spatial-coarse-grad-scale", type=float, default=1.0,
+                        help="backward gradient scale on coarse readout to spatial write in [0, 1] (default: 1.0)")
+    parser.add_argument("--spatial-memory-grad-scale", type=float, default=0.1,
+                        help="backward gradient scale from spatial write into actor minGRU in [0, 1] (default: 0.1)")
+    parser.add_argument("--spatial-lr-scale", type=float, default=0.25,
+                        help="learning-rate scale for actor.spatial relative to actor body (default: 0.25)")
+    parser.add_argument("--spatial-max-grad-norm", type=float, default=0.5,
+                        help="independent gradient-norm clip for actor.spatial (default: 0.5)")
+    parser.add_argument("--rim-probability", type=float, default=0.5,
+                        help="per-episode probability of a raised rim around the opening (default: 0.5)")
     parser.add_argument("--episode-seconds", type=float, default=InsertionCfg.episode_seconds)
     parser.add_argument("--actuator", choices=ACTUATORS, default="six_spring")
     parser.add_argument("--piper-controller", choices=PIPER_CONTROLLERS, default="admittance",
@@ -227,20 +254,53 @@ def main() -> None:
     if not config_path.exists():
         prepare(args)
     else:
-        existing_dist = json.loads(config_path.read_text()).get("runner", {}).get("actor", {}).get("distribution_cfg", {})
+        existing_meta = json.loads(config_path.read_text())
+        existing_env = existing_meta.get("environment", {})
+        existing_runner = existing_meta.get("runner", {})
+        existing_actor = existing_runner.get("actor", {})
+        existing_dist = existing_actor.get("distribution_cfg", {})
+        existing_alg = existing_runner.get("algorithm", {})
+        existing_mode = existing_dist.get("temporal_mode", "block")
+        existing_resamp = int(existing_dist.get("resample_steps", 25))
+        default_rho = (existing_resamp - 1.0) / (existing_resamp + 1.0) if existing_resamp > 1 else 0.0
+        raw_rho = existing_dist.get("max_rho")
+        existing_max_rho = 0.0 if existing_mode == "block" else (default_rho if raw_rho is None else float(raw_rho))
+        existing_spatial_clip = existing_alg.get("spatial_max_grad_norm")
+        if existing_spatial_clip is None:
+            existing_spatial_clip = existing_alg.get("max_grad_norm", 1.0)
+        raw_cgs = existing_actor.get("spatial_coarse_grad_scale")
+        existing_cgs = (0.0 if existing_actor.get("spatial_detach_coarse", False) else 1.0) if raw_cgs is None else float(raw_cgs)
+        raw_mgs = existing_actor.get("spatial_memory_grad_scale")
+        existing_mgs = (0.0 if existing_actor.get("spatial_detach_memory", False) else 1.0) if raw_mgs is None else float(raw_mgs)
         argv = sys.argv[1:]
-        for flag, key, value, default in (
-            ("--gsde-temporal-mode", "temporal_mode", args.gsde_temporal_mode, "block"),
-            ("--gsde-gate-mode", "gate_mode", args.gsde_gate_mode, "contact"),
-            ("--gsde-max-rho", "max_rho", args.gsde_max_rho, None),
-            ("--gsde-resample-steps", "resample_steps", args.gsde_resample_steps, 25),
-        ):
+        checks = (
+            ("--gsde-temporal-mode", "temporal_mode", args.gsde_temporal_mode, existing_mode),
+            ("--gsde-gate-mode", "gate_mode", args.gsde_gate_mode, existing_dist.get("gate_mode", "contact")),
+            ("--gsde-max-rho", "max_rho", args.gsde_max_rho, existing_max_rho),
+            ("--gsde-resample-steps", "resample_steps", args.gsde_resample_steps, existing_resamp),
+            ("--spatial-memory", "spatial_memory", args.spatial_memory, bool(existing_env.get("spatial_memory", False))),
+            ("--height-coef", "height_coef", args.height_coef, existing_alg.get("height_coef", 0.0)),
+            ("--spatial-coarse-pooling", "spatial_coarse_pooling", args.spatial_coarse_pooling,
+             existing_actor.get("spatial_coarse_pooling", "sum")),
+            ("--spatial-coarse-grad-scale", "spatial_coarse_grad_scale", args.spatial_coarse_grad_scale, existing_cgs),
+            ("--spatial-memory-grad-scale", "spatial_memory_grad_scale", args.spatial_memory_grad_scale, existing_mgs),
+            ("--spatial-lr-scale", "spatial_lr_scale", args.spatial_lr_scale, existing_alg.get("spatial_lr_scale", 1.0)),
+            ("--spatial-max-grad-norm", "spatial_max_grad_norm", args.spatial_max_grad_norm, existing_spatial_clip),
+            ("--actor-min-lr", "actor_min_lr", args.actor_min_lr, existing_alg.get("actor_min_lr", DEFAULT_ACTOR_MIN_LR)),
+            ("--actor-max-lr", "actor_max_lr", args.actor_max_lr, existing_alg.get("actor_max_lr", 1e-2)),
+        )
+        for flag, key, value, existing in checks:
             if any(a == flag or a.startswith(flag + "=") for a in argv):
-                existing = existing_dist.get(key, default)
-                if value != existing:
+                mismatch = (
+                    not math.isclose(value, existing, rel_tol=1e-9, abs_tol=1e-12)
+                    if isinstance(value, (int, float)) and isinstance(existing, (int, float))
+                    and not isinstance(value, bool) and not isinstance(existing, bool)
+                    else value != existing
+                )
+                if mismatch:
                     raise ValueError(
                         f"Existing {config_path} uses {key}={existing!r}, conflicting with "
-                        f"{flag}={value!r}; use a new --output directory to switch gSDE settings")
+                        f"{flag}={value!r}; use a new --output directory to switch training settings")
     if not args.prepare_only:
         supervise(args.output, "cuda:0")
 

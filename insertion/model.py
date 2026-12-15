@@ -219,8 +219,8 @@ class AR1ContactGate:
             return rho.unsqueeze(-1)
 
         wrench = actor_obs[:, 7:13]
-        preloaded = ((torch.linalg.vector_norm(wrench[:, :3], dim=-1) > self.preload_force)
-                     | (torch.linalg.vector_norm(wrench[:, 3:], dim=-1) > self.preload_moment))
+        w_norm = torch.linalg.vector_norm(wrench.reshape(-1, 2, 3), dim=-1)
+        preloaded = (w_norm[:, 0] > self.preload_force) | (w_norm[:, 1] > self.preload_moment)
         # 首帧暂存零偏基准；若首帧自身已带力/力矩预载（真机开局），直接进接触态并冻结 tare
         first2 = first[:, None]
         tare = torch.where(first2, torch.where(preloaded[:, None], 0.0, wrench), tare)
@@ -231,11 +231,10 @@ class AR1ContactGate:
         prev_wrench = torch.where(first2, wrench, prev_wrench)
 
         delta = wrench - tare
-        step_delta = wrench - prev_wrench
-        df = torch.linalg.vector_norm(delta[:, :3], dim=-1)
-        dm = torch.linalg.vector_norm(delta[:, 3:], dim=-1)
-        step_quiet = ((torch.linalg.vector_norm(step_delta[:, :3], dim=-1) < self.tare_max_step_force)
-                      & (torch.linalg.vector_norm(step_delta[:, 3:], dim=-1) < self.tare_max_step_moment))
+        d_norm = torch.linalg.vector_norm(delta.reshape(-1, 2, 3), dim=-1)
+        s_norm = torch.linalg.vector_norm((wrench - prev_wrench).reshape(-1, 2, 3), dim=-1)
+        df, dm = d_norm[:, 0], d_norm[:, 1]
+        step_quiet = (s_norm[:, 0] < self.tare_max_step_force) & (s_norm[:, 1] < self.tare_max_step_moment)
         entered = (df > self.enter_force) | (dm > self.enter_moment) | preloaded
         # tare 有效时按相对残差判定卸载；tare 因开局预载作废时脱离强预载且连续稳态即可确认卸载并重采，防死锁
         low_residual = (~preloaded) & torch.where(
@@ -473,6 +472,12 @@ class MinGRU(nn.Module):
 
 class SkipRNNModel(RNNModel):
     def __init__(self, *args, spatial_memory: bool = False,
+                 spatial_normalize: bool = False,
+                 spatial_detach_coarse: bool = False,
+                 spatial_detach_memory: bool = False,
+                 spatial_coarse_pooling: str = "sum",
+                 spatial_coarse_grad_scale: float | None = None,
+                 spatial_memory_grad_scale: float | None = None,
                  memory_dims: int | None = None,
                  obs_encoding: list | tuple | None = None,
                  action_bound: list | tuple | None = None, **kwargs) -> None:
@@ -505,7 +510,13 @@ class SkipRNNModel(RNNModel):
         # 只借用 rsl_rl RNN 封装的隐状态管理；GRU 的门依赖隐状态，训练中递归权重增长后策略对参数极度敏感
         rnn = self.rnn.rnn
         cast(Any, self.rnn).rnn = MinGRU(self.encoded_memory_dims, rnn.hidden_size, rnn.num_layers, CHRONO_MAX_STEPS)
-        self.spatial = SpatialMemory(self.latent_dim) if spatial_memory else None
+        self.spatial = (SpatialMemory(self.latent_dim, normalize_read=spatial_normalize,
+                                      detach_coarse=spatial_detach_coarse,
+                                      detach_memory=spatial_detach_memory,
+                                      coarse_pooling=spatial_coarse_pooling,
+                                      coarse_grad_scale=spatial_coarse_grad_scale,
+                                      memory_grad_scale=spatial_memory_grad_scale)
+                        if spatial_memory else None)
 
     def forward(self, obs, masks: torch.Tensor | None = None, hidden_state=None,
                 stochastic_output: bool = False) -> torch.Tensor:

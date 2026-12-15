@@ -42,6 +42,7 @@ class SmoothPPO(PPO):
                  critic_learning_rate: float | Literal["actor"] = "actor",
                  target_std: float | None = None, entropy_dual_lr: float = 1e-4, entropy_dual_rho: float = 0.01,
                  entropy_alpha_max: float = 0.05, std_lr_scale: float = 1.0,
+                 spatial_lr_scale: float = 1.0, spatial_max_grad_norm: float | None = None,
                  **kwargs) -> None:
         # 兼容旧检查点 runner 配置中的已退役参数（仅零值时忽略）
         for legacy in ("map_coef", "map_learning_rate", "reference_coef"):
@@ -53,6 +54,10 @@ class SmoothPPO(PPO):
             raise ValueError("actor_min_lr and actor_max_lr must satisfy 0 < min <= max <= 1e-1")
         if not math.isfinite(std_lr_scale) or not 0 < std_lr_scale <= 1.0:
             raise ValueError("std_lr_scale must be finite and in (0, 1]")
+        if not math.isfinite(spatial_lr_scale) or not 0 < spatial_lr_scale <= 1.0:
+            raise ValueError("spatial_lr_scale must be finite and in (0, 1]")
+        if spatial_max_grad_norm is not None and (not math.isfinite(spatial_max_grad_norm) or spatial_max_grad_norm <= 0):
+            raise ValueError("spatial_max_grad_norm must be None or finite and positive")
         if not (math.isfinite(entropy_dual_lr) and entropy_dual_lr >= 0
                 and math.isfinite(entropy_dual_rho) and entropy_dual_rho >= 0
                 and math.isfinite(entropy_alpha_max) and entropy_alpha_max >= 0):
@@ -79,6 +84,7 @@ class SmoothPPO(PPO):
         self.stiffness_coef = stiffness_coef
         self.height_coef = height_coef
         self.spatial_start = None
+        self._spatial_buf: tuple[torch.Tensor, torch.Tensor] | None = None
         self.ar1_start_u: torch.Tensor | None = None
         self.ar1_rho: torch.Tensor | None = None
         self.memory: torch.Tensor | None = None
@@ -91,11 +97,20 @@ class SmoothPPO(PPO):
 
         critic_lr = self.learning_rate if follows_actor else critic_learning_rate
         actor_params = list(self.actor.parameters())
-        dist = getattr(self.actor, "distribution", None)
+        dist = getattr(self._raw_actor, "distribution", None)
         dist_params = list(dist.parameters()) if dist is not None else []
         dist_set = set(dist_params)
-        split_std = std_lr_scale < 1.0 and bool(dist_params)
+        spatial_mod = getattr(self._raw_actor, "spatial", None)
+        spatial_params = list(spatial_mod.parameters()) if spatial_mod is not None else []
+        spatial_set = set(spatial_params)
+        self.spatial_params = tuple(spatial_params)
+        self.actor_main_params = tuple(p for p in actor_params if p not in spatial_set)
+        self.spatial_max_grad_norm = (float(self.max_grad_norm) if spatial_max_grad_norm is None
+                                      else float(spatial_max_grad_norm))
         self.dist_param_indices = tuple(i for i, p in enumerate(actor_params) if p in dist_set)
+        self.spatial_param_indices = tuple(i for i, p in enumerate(actor_params) if p in spatial_set)
+        split_std = std_lr_scale < 1.0 and bool(self.dist_param_indices)
+        split_spatial = spatial_lr_scale < 1.0 and bool(self.spatial_param_indices)
         self.std_param_indices = self.dist_param_indices if split_std else ()
         self.num_actor_params = len(actor_params)
 
@@ -105,11 +120,21 @@ class SmoothPPO(PPO):
         stiffness_params = list(stiffness_head.parameters()) if stiffness_coef > 0 and stiffness_head is not None else []
         aux_params = set(phase_params + stiffness_params)
         # param_groups[0] 保持为全速 actor 主体，确保 rsl_rl.PPO.load 读回主学习率
-        groups: list[dict[str, Any]] = (
-            [{"params": [p for p in actor_params if p not in dist_set]},
-             {"params": dist_params, "lr": self.learning_rate * std_lr_scale}]
-            if split_std else [{"params": actor_params}])
-        adaptive_scales = [1.0, std_lr_scale] if split_std else [1.0]
+        excluded = (set(self.dist_param_indices) if split_std else set()) | (
+            set(self.spatial_param_indices) if split_spatial else set())
+        body_indices = [i for i in range(self.num_actor_params) if i not in excluded]
+        groups: list[dict[str, Any]] = [{"params": [actor_params[i] for i in body_indices]}]
+        adaptive_scales = [1.0]
+        actor_order = list(body_indices)
+        if split_std:
+            groups.append({"params": dist_params, "lr": self.learning_rate * std_lr_scale})
+            adaptive_scales.append(std_lr_scale)
+            actor_order.extend(self.dist_param_indices)
+        if split_spatial:
+            groups.append({"params": spatial_params, "lr": self.learning_rate * spatial_lr_scale})
+            adaptive_scales.append(spatial_lr_scale)
+            actor_order.extend(self.spatial_param_indices)
+        self.actor_param_order = tuple(actor_order)
         groups.append({"params": [p for p in self.critic.parameters() if p not in aux_params], "lr": critic_lr})
         if follows_actor:
             adaptive_scales.append(1.0)
@@ -123,6 +148,9 @@ class SmoothPPO(PPO):
         self.adaptive_scales = tuple(adaptive_scales)
         self.num_adaptive_groups = len(self.adaptive_scales)
         self.fixed_rates = [g["lr"] for g in self.optimizer.param_groups[self.num_adaptive_groups:]]
+        if self.schedule == "adaptive":
+            self.learning_rate = min(self.actor_max_lr, max(self.actor_min_lr, float(self.learning_rate)))
+            self.apply_adaptive_rate()
         self._ar1_mode = getattr(dist, "temporal_mode", "block") == "ar1"
         if dist is not None and hasattr(dist, "temporal_mode"):
             gate = getattr(dist, "gate", None)
@@ -130,6 +158,17 @@ class SmoothPPO(PPO):
                 "gSDE distribution active: temporal_mode=%s, resample_steps=%s, max_rho=%.4f, gate_mode=%s",
                 dist.temporal_mode, getattr(dist, "resample_steps", None),
                 float(getattr(dist, "max_rho", 0.0)), getattr(gate, "gate_mode", "none"),
+            )
+        if spatial_mod is not None:
+            logging.info(
+                "SpatialMemory active: normalize_read=%s, coarse_pooling=%s, coarse_scale=%.1f, "
+                "coarse_grad_scale=%.3f, memory_grad_scale=%.3f, spatial_lr_scale=%.3f, spatial_max_grad_norm=%.3f",
+                getattr(spatial_mod, "normalize_read", False),
+                getattr(spatial_mod, "coarse_pooling", "sum"),
+                float(getattr(spatial_mod, "coarse_scale", 0.0)),
+                float(getattr(spatial_mod, "coarse_grad_scale", 0.0)),
+                float(getattr(spatial_mod, "memory_grad_scale", 0.0)),
+                spatial_lr_scale, self.spatial_max_grad_norm,
             )
 
     def set_target_std(self, target_std: float | None) -> None:
@@ -151,44 +190,64 @@ class SmoothPPO(PPO):
         saved = super().save()
         if self.target_entropy is not None:
             saved["entropy_alpha"] = self.entropy_alpha
+        if self.actor_param_order != tuple(range(self.num_actor_params)):
+            saved["actor_param_order"] = list(self.actor_param_order)
         return saved
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
-        saved = loaded_dict.get("optimizer_state_dict")
+        load_optimizer = (load_cfg is None) or bool(load_cfg.get("optimizer", False))
+        saved = loaded_dict.get("optimizer_state_dict") if load_optimizer else None
         groups = self.optimizer.param_groups
-        if saved and len(saved["param_groups"]) != len(groups):
-            ids = [i for group in saved["param_groups"] for i in group["params"]]
-            if len(ids) != sum(len(group["params"]) for group in groups):
-                raise ValueError("checkpoint optimizer parameter count does not match the model")
-            saved_split = (bool(self.dist_param_indices)
-                           and len(saved["param_groups"][0]["params"]) == self.num_actor_params - len(self.dist_param_indices))
-            if self.std_param_indices and not saved_split:
-                # 旧检查点 actor 参数未拆分：按索引把 std 参数移到 actor 主体之后，逐张量保留 Adam 动量
-                std_set = set(self.std_param_indices)
-                actor_ids = ids[:self.num_actor_params]
-                ids = ([actor_ids[i] for i in range(self.num_actor_params) if i not in std_set]
-                       + [actor_ids[i] for i in self.std_param_indices]
-                       + ids[self.num_actor_params:])
-            elif not self.std_param_indices and saved_split:
-                # 从已拆分检查点切回 std_lr_scale=1.0：按原索引将 std 参数插回 actor 主体，保持动量逐张量对齐
-                n_body = self.num_actor_params - len(self.dist_param_indices)
-                body_iter = iter(ids[:n_body])
-                std_iter = iter(ids[n_body:self.num_actor_params])
-                std_set = set(self.dist_param_indices)
-                actor_ids = [next(std_iter) if i in std_set else next(body_iter) for i in range(self.num_actor_params)]
-                ids = actor_ids + ids[self.num_actor_params:]
-            regrouped, start = [], 0
-            for group in groups:
-                regrouped.append({**saved["param_groups"][0], "params": ids[start:start + len(group["params"])]})
-                start += len(group["params"])
-            loaded_dict = {**loaded_dict, "optimizer_state_dict": {**saved, "param_groups": regrouped}}
+        if saved:
+            saved_sizes = [len(group["params"]) for group in saved["param_groups"]]
+            cur_sizes = [len(group["params"]) for group in groups]
+            saved_order = loaded_dict.get("actor_param_order")
+            need_regroup = (
+                saved_sizes != cur_sizes
+                or (saved_order is not None and tuple(saved_order) != self.actor_param_order)
+            )
+            if need_regroup:
+                ids = [i for group in saved["param_groups"] for i in group["params"]]
+                if len(ids) != sum(cur_sizes):
+                    raise ValueError("checkpoint optimizer parameter count does not match the model")
+                if saved_order is None:
+                    # 历史检查点最多仅拆分过 distribution.log_std 参数组
+                    saved_std_split = (
+                        bool(self.dist_param_indices)
+                        and len(saved["param_groups"][0]["params"]) == self.num_actor_params - len(self.dist_param_indices)
+                    )
+                    if saved_std_split:
+                        dist_set = set(self.dist_param_indices)
+                        saved_order = ([i for i in range(self.num_actor_params) if i not in dist_set]
+                                       + list(self.dist_param_indices))
+                    else:
+                        saved_order = list(range(self.num_actor_params))
+                if (len(saved_order) != self.num_actor_params
+                        or set(saved_order) != set(range(self.num_actor_params))):
+                    raise ValueError("invalid checkpoint actor_param_order")
+                id_by_orig = dict(zip(saved_order, ids[:self.num_actor_params], strict=True))
+                ids = [id_by_orig[orig] for orig in self.actor_param_order] + ids[self.num_actor_params:]
+                regrouped, start = [], 0
+                for group in groups:
+                    regrouped.append({**saved["param_groups"][0], "params": ids[start:start + len(group["params"])]})
+                    start += len(group["params"])
+                loaded_dict = {**loaded_dict, "optimizer_state_dict": {**saved, "param_groups": regrouped}}
         loaded = super().load(loaded_dict, load_cfg, strict)
-        if self.target_entropy is not None and "entropy_alpha" in loaded_dict:
+        if load_optimizer and self.target_entropy is not None and "entropy_alpha" in loaded_dict:
             self.entropy_alpha = min(self.entropy_alpha_max, max(0.0, float(loaded_dict["entropy_alpha"])))
+        if self.schedule == "adaptive":
+            self.learning_rate = min(self.actor_max_lr, max(self.actor_min_lr, float(self.learning_rate)))
         self.apply_adaptive_rate()
         for group, rate in zip(self.optimizer.param_groups[self.num_adaptive_groups:], self.fixed_rates, strict=True):
             group["lr"] = rate
         return loaded
+
+    def _global_mean_divisor(self, local_count: torch.Tensor) -> torch.Tensor:
+        if not self.is_multi_gpu:
+            return local_count.clamp_min(1.)
+        total = local_count.detach().to(torch.float32).clone()
+        torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM)
+        return total.clamp_min(1.) / self.gpu_world_size
 
     def store_memory(self, module, inputs, output) -> None:
         del module, inputs
@@ -203,30 +262,52 @@ class SmoothPPO(PPO):
         target: torch.Tensor = unpad_trajectories(batch.observations["stiffness"], batch.masks)
         free_air: torch.Tensor = unpad_trajectories(batch.observations["free_air"], batch.masks)
         weight: torch.Tensor = torch.ones_like(free_air) - free_air
-        count = weight.sum().clamp_min(1.) * target.shape[-1]
+        local_steps = weight.sum()
+        dim = target.shape[-1]
+        denom = self._global_mean_divisor(local_steps) * dim
         squared = ((getattr(self._raw_critic, "stiffness_head")(self.memory) - target).square() * weight).sum()
-        mse = squared / count
-        mean = torch.sum(target * weight, dim=(0, 1)) / weight.sum().clamp_min(1.)
-        variance = ((target - mean).square() * weight).sum() / count
-        return mse, (squared.detach() / count) / variance.clamp_min(1e-6)
+        mse = squared / denom
+        with torch.no_grad():
+            t_sum = torch.sum(target * weight, dim=(0, 1))
+            t_sq_sum = torch.sum(target.square() * weight, dim=(0, 1))
+            stats = torch.cat((local_steps.reshape(1), squared.detach().reshape(1), t_sum, t_sq_sum)).to(torch.float64)
+            if self.is_multi_gpu:
+                torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+            g_steps = stats[0].clamp_min(1.0)
+            g_sq = stats[1]
+            g_mean = stats[2:2 + dim] / g_steps
+            g_var = ((stats[2 + dim:] / g_steps) - g_mean.square()).mean().clamp_min(1e-6)
+            residual = ((g_sq / (g_steps * dim)) / g_var).to(mse.dtype)
+        return mse, residual
 
     def act(self, obs):
         spatial = getattr(self._raw_actor, "spatial", None)
         if spatial is not None and self.storage.step == 0:
             spatial.initialize(obs["actor"])
+            assert spatial.coarse is not None
+            flat = spatial.flat_grid
             with torch.inference_mode(False):
-                self.spatial_start = (spatial.flat_grid.clone(), spatial.coarse.clone())
+                if (self._spatial_buf is None
+                        or self._spatial_buf[0].shape != flat.shape
+                        or self._spatial_buf[0].device != flat.device
+                        or self._spatial_buf[0].dtype != flat.dtype):
+                    self._spatial_buf = (flat.clone(), spatial.coarse.clone())
+                else:
+                    self._spatial_buf[0].copy_(flat)
+                    self._spatial_buf[1].copy_(spatial.coarse)
+                self.spatial_start = self._spatial_buf
         dist = getattr(self._raw_actor, "distribution", None)
         if self._ar1_mode and self.storage.step == 0:
             assert dist is not None
             n = obs["actor"].shape[0]
+            obs_device = obs["actor"].device
             with torch.inference_mode(False):
                 self.ar1_start_u = (dist.prev_u.clone()
                                     if dist.prev_u is not None and dist.prev_u.shape == (n, dist.output_dim)
-                                    else torch.zeros((n, dist.output_dim), dtype=obs["actor"].dtype, device=self.device))
+                                    else torch.zeros((n, dist.output_dim), dtype=obs["actor"].dtype, device=obs_device))
                 steps = self.storage.num_transitions_per_env
-                if self.ar1_rho is None or self.ar1_rho.shape[:2] != (steps, n) or self.ar1_rho.device != self.device:
-                    self.ar1_rho = torch.zeros(steps, n, 1, dtype=obs["actor"].dtype, device=self.device)
+                if self.ar1_rho is None or self.ar1_rho.shape[:2] != (steps, n) or self.ar1_rho.device != obs_device:
+                    self.ar1_rho = torch.zeros(steps, n, 1, dtype=obs["actor"].dtype, device=obs_device)
         actions = super().act(obs)
         if self._ar1_mode:
             assert dist is not None and self.ar1_rho is not None and dist.last_rho is not None
@@ -261,11 +342,13 @@ class SmoothPPO(PPO):
         perturbed["actor"] = actor_obs
         mean = self.actor(perturbed, masks=batch.masks, hidden_state=batch.hidden_states[0])
         weight = unpad_trajectories(free, batch.masks)
-        return ((mean - clean_mean).square().sum(-1, keepdim=True) * weight).sum() / weight.sum().clamp_min(1.)
+        return ((mean - clean_mean).square().sum(-1, keepdim=True) * weight).sum() / self._global_mean_divisor(weight.sum())
 
     def _recurrent_mini_batches(self):
         # 整轮只切分填充一次，每个 epoch 对环境维随机打乱（成组算法按整组打乱保持组内基线对消），避免按形状顺序连续更新
         storage = self.storage
+        if storage.num_transitions_per_env < 2:
+            raise ValueError("recurrent PPO requires num_steps_per_env >= 2")
         assert storage.distribution_params is not None
         size = storage.num_envs // self.num_mini_batches
         padded_obs, masks = split_and_pad_trajectories(storage.observations, storage.dones)
@@ -311,8 +394,12 @@ class SmoothPPO(PPO):
                 )
 
     def update(self) -> dict[str, float]:
-        totals = {"value": 0., "surrogate": 0., "entropy": 0., "smooth": 0., "kl": 0.,
-                  "phase": 0., "phase_accuracy": 0., "stiffness": 0., "stiffness_residual": 0.}
+        totals: dict[str, float] = {"kl": 0.}
+        gpu_totals: dict[str, torch.Tensor] = {
+            k: torch.zeros((), dtype=torch.float64, device=self.device)
+            for k in ("value", "surrogate", "entropy", "smooth",
+                      "phase", "phase_accuracy", "stiffness", "stiffness_residual")
+        }
         recurrent = self.actor.is_recurrent or self.critic.is_recurrent
         size = self.storage.num_envs // self.num_mini_batches
         if recurrent:
@@ -325,8 +412,14 @@ class SmoothPPO(PPO):
             )
         if self.ar1_start_u is not None and not recurrent:
             raise ValueError("AR(1) gSDE requires recurrent trajectory batches")
-        if self.spatial_start is not None:
-            totals.update(height=0., height_mae_mm=0.)
+        if self.spatial_params and self.spatial_start is None:
+            raise ValueError("SpatialMemory update requires spatial_start captured in act()")
+        if self.spatial_start is not None and (self.height_coef > 0 or HEIGHT_TARGET in self.storage.observations):
+            gpu_totals["height"] = torch.zeros((), dtype=torch.float64, device=self.device)
+            gpu_totals["height_mae_mm"] = torch.zeros((), dtype=torch.float64, device=self.device)
+        if self.spatial_params:
+            gpu_totals["actor_grad_norm"] = torch.zeros((), dtype=torch.float64, device=self.device)
+            gpu_totals["spatial_grad_norm"] = torch.zeros((), dtype=torch.float64, device=self.device)
         ar1_accum: torch.Tensor | None = None
         if self.ar1_start_u is not None:
             # 整轮跨卡无偏累加 [kl_f_sum, kl_f_cnt, kl_s_sum, kl_s_cnt, rho_sum, step_cnt, fine_cnt,
@@ -420,27 +513,38 @@ class SmoothPPO(PPO):
                                    next_entropy_alpha + self.entropy_dual_rho * max(0.0, deficit))
             loss = surrogate_loss + self.value_loss_coef * value_loss - entropy_coef * mean_entropy
             # 须在平滑正则再次前向覆盖 memory 之前计算
-            phase = phase_accuracy = torch.zeros((), device=self.device)
+            zero = torch.zeros((), device=self.device)
+            phase = phase_accuracy = zero
             if self.phase_coef > 0:
                 phase, phase_accuracy = self.phase_loss(batch)
                 loss = loss + self.phase_coef * phase
-            stiffness = stiffness_residual = torch.zeros((), device=self.device)
+            stiffness = stiffness_residual = zero
             if self.stiffness_coef > 0:
                 stiffness, stiffness_residual = self.stiffness_loss(batch)
                 loss = loss + self.stiffness_coef * stiffness
-            height_vals: tuple[float, float] | None = None
+            height_vals: tuple[torch.Tensor, torch.Tensor] | None = None
             if self.spatial_start is not None:
-                assert batch.masks is not None
-                target = unpad_trajectories(batch.observations[HEIGHT_TARGET], batch.masks)
                 spatial = getattr(self._raw_actor, "spatial")
-                height_loss, height_error = spatial.height_loss(target, None, None)
-                loss = loss + self.height_coef * height_loss
-                height_vals = (height_loss.detach().item(), height_error.item())
-            extra_vals: dict[str, float] = {}
+                if self.height_coef > 0:
+                    assert batch.masks is not None and spatial.patch_valid is not None
+                    target = unpad_trajectories(batch.observations[HEIGHT_TARGET], batch.masks)
+                    h_div = self._global_mean_divisor(spatial.patch_valid.sum())
+                    height_loss, height_error = spatial.height_loss(target, None, h_div)
+                    loss = loss + self.height_coef * height_loss
+                    height_vals = (height_loss.detach(), height_error.detach())
+                elif HEIGHT_TARGET in batch.observations:
+                    # height_coef == 0 时严格断开计算图，避免 Adam 零梯度动量漂移；仅无梯度监控
+                    assert batch.masks is not None and spatial.patch_valid is not None
+                    with torch.inference_mode():
+                        target = unpad_trajectories(batch.observations[HEIGHT_TARGET], batch.masks)
+                        h_div = self._global_mean_divisor(spatial.patch_valid.sum())
+                        height_loss, height_error = spatial.height_loss(target, None, h_div)
+                        height_vals = (height_loss, height_error)
+            extra_vals: dict[str, torch.Tensor] = {}
             for name, extra in self.extra_losses(batch, distribution_params, envs).items():
                 loss = loss + extra
-                extra_vals[name] = extra.item()
-            smooth = torch.zeros((), device=self.device)
+                extra_vals[name] = extra.detach()
+            smooth = zero
             if self.smooth_coef > 0:
                 smooth = self.smooth_loss(batch, clean_mean)
                 loss = loss + self.smooth_coef * smooth
@@ -449,9 +553,19 @@ class SmoothPPO(PPO):
             loss.backward()
             if self.is_multi_gpu:
                 self.reduce_parameters()
-            actor_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-            critic_norm = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-            grad_bad = (~(torch.isfinite(actor_norm) & torch.isfinite(critic_norm))).to(torch.int32)
+            if self.spatial_params:
+                # 空间记忆与主干分模块限幅，彻底防止 spatial 梯度挤压 rnn/mlp/std
+                actor_norm = nn.utils.clip_grad_norm_(self.actor_main_params, self.max_grad_norm)
+                spatial_norm: torch.Tensor | None = nn.utils.clip_grad_norm_(
+                    self.spatial_params, self.spatial_max_grad_norm)
+                critic_norm = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+                grad_bad = (~(torch.isfinite(actor_norm) & torch.isfinite(spatial_norm)
+                              & torch.isfinite(critic_norm))).to(torch.int32)
+            else:
+                actor_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+                spatial_norm = None
+                critic_norm = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+                grad_bad = (~(torch.isfinite(actor_norm) & torch.isfinite(critic_norm))).to(torch.int32)
             if self.is_multi_gpu:
                 torch.distributed.all_reduce(grad_bad, op=torch.distributed.ReduceOp.MAX)
             if grad_bad.item():
@@ -463,22 +577,35 @@ class SmoothPPO(PPO):
             if self.target_entropy is not None:
                 self.entropy_alpha = next_entropy_alpha
                 totals["entropy_alpha"] += entropy_coef
-            if height_vals is not None:
-                totals["height"] += height_vals[0]
-                totals["height_mae_mm"] += height_vals[1]
-            for name, val in extra_vals.items():
-                totals[name] = totals.get(name, 0.) + val
-
-            totals["value"] += value_loss.item()
-            totals["surrogate"] += surrogate_loss.item()
-            totals["entropy"] += mean_entropy.item()
-            totals["smooth"] += smooth.item()
-            totals["phase"] += phase.item()
-            totals["phase_accuracy"] += phase_accuracy.item()
-            totals["stiffness"] += stiffness.item()
-            totals["stiffness_residual"] += stiffness_residual.item()
+            with torch.no_grad():
+                gpu_totals["value"].add_(value_loss.detach())
+                gpu_totals["surrogate"].add_(surrogate_loss.detach())
+                gpu_totals["entropy"].add_(mean_entropy.detach())
+                gpu_totals["smooth"].add_(smooth.detach())
+                gpu_totals["phase"].add_(phase.detach())
+                gpu_totals["phase_accuracy"].add_(phase_accuracy.detach())
+                gpu_totals["stiffness"].add_(stiffness.detach())
+                gpu_totals["stiffness_residual"].add_(stiffness_residual.detach())
+                if spatial_norm is not None:
+                    gpu_totals["actor_grad_norm"].add_(actor_norm.detach())
+                    gpu_totals["spatial_grad_norm"].add_(spatial_norm.detach())
+                if height_vals is not None:
+                    gpu_totals["height"].add_(height_vals[0])
+                    gpu_totals["height_mae_mm"].add_(height_vals[1])
+                for name, val in extra_vals.items():
+                    if name not in gpu_totals:
+                        gpu_totals[name] = torch.zeros((), dtype=torch.float64, device=self.device)
+                    gpu_totals[name].add_(val)
         self.spatial_start = None
         self.ar1_start_u = None
+        if gpu_totals:
+            keys = list(gpu_totals)
+            stacked = torch.stack([gpu_totals[k] for k in keys])
+            if self.is_multi_gpu:
+                torch.distributed.all_reduce(stacked, op=torch.distributed.ReduceOp.SUM)
+                stacked /= self.gpu_world_size
+            for key, val in zip(keys, stacked.cpu().tolist(), strict=True):
+                totals[key] = float(val)
         totals = self.finish_update(totals)
         self.storage.clear()
         batch_slots = self.num_learning_epochs * self.num_mini_batches

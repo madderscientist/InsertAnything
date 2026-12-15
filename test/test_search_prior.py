@@ -527,6 +527,10 @@ class SearchPriorTests(unittest.TestCase):
                     obs_encoding=[list(g) for g in INSERTION_OBS_ENCODING],
                     action_bound=list(DEFAULT_ACTION_BOUND),
                     spatial_memory=spatial,
+                    spatial_normalize=spatial,
+                    spatial_coarse_pooling="masked_mean" if spatial else "sum",
+                    spatial_coarse_grad_scale=1.0 if spatial else None,
+                    spatial_memory_grad_scale=0.1 if spatial else None,
                     distribution_cfg={"class_name": GSDE_DISTRIBUTION, "init_std": 0.4},
                 ).eval()
                 cfg = InsertionCfg(spatial_memory=spatial, escape_tilt_deg=45.0,
