@@ -90,12 +90,12 @@ micromamba run -n amlt amlt ssh <实验名> :train_search_a100x8 \
 - 推荐配置每步梯度的数据量是本地的 6 倍（全局 9216 vs 1536 条 128 步序列），每轮梯度步数不变；需按墙钟时间对比学习曲线，可加 48 个 minibatch 对照（更新耗时几乎不变，梯度步数 ×3）
 - `benchmark_throughput.py` 把显存满后的 SIGABRT 判为非 OOM 错误并中止扫描，读结果时注意
 
-## 镜像
+## 镜像与 SFI 合规
 
 - 镜像只作外壳，Python 环境由 `setup_env.sh` 自建（torch 2.14.1+cu126 自带 CUDA 运行库，与镜像 CUDA 版本无关），换镜像无需改代码
-- 官方 ACPT 镜像不再维护且有问题，已禁用（含 `mcr.microsoft.com/aifx/acpt/*`），用旧镜像会收到警告
-- 只用组自维护镜像，两者仅 CUDA 版本不同，`latest` 可能每天指向新构建：`eaiacr.azurecr.io/sig/ubuntu2204-cu126-py312-torch214x:latest`（各 yaml 默认，与 setup_env 的 cu126 torch / cu12 warp 一致）、`eaiacr.azurecr.io/sig/ubuntu2204-cu132-py312-torch215x:latest`
-- 2026-12-04 两个组镜像的 `amlt scan-image` 均报 6 个 Critical FedRAMP P0 漏洞（wget、libncurses6、libzstd1、libbpf0、dbus、libpython3.10-minimal，无修复），默认 `amlt run` 会拦截；组里确认可跳过，提交时只对该命令加 `FEDRAMP_SCANNER_SCAN_MODE=None`（如 `FEDRAMP_SCANNER_SCAN_MODE=None micromamba run -n amlt amlt run ...`）
+- 旧版 Singularity 官方镜像与旧 ACPT 镜像已停维并会触发 S360/SFI 告警，严禁使用；**新作业一律使用组内每日更新的最新 ACR 镜像**：`eaiacr.azurecr.io/sig/ubuntu2204-cu126-py312-torch214x:latest`（各 yaml 默认，与 `setup_env.sh` 的 cu126 torch / cu12 warp 一致）或 `eaiacr.azurecr.io/sig/ubuntu2204-cu132-py312-torch215x:latest`
+- **提交前保持 `fedramp-scanner` 为最新并启用自动扫描**（`fedramp-scanner upgrade`），**不要**用 `FEDRAMP_SCANNER_SCAN_MODE=None` 绕过全量扫描；如基础镜像仅剩上游确认无修复的 OS 级 CVE，仅可通过本地 `fedramp-scanner.toml` 做短期精确 CVE 豁免
+- **旧镜像作业不得长期挂起或仅 Pause**（S360 要求彻底停止/跑完，Pause 不会消除告警），所有使用旧摘要的作业均须设有限时长（如 48 h）并在 SFI ETA 前自然结束或取消
 - 不可用：`amlt-sing/acpt-torch*`（Brotli 红旗名单）、`msrcommonacr.azurecr.io`（工作区身份无拉取权限）
 
 ## 已知坑
